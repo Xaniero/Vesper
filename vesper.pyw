@@ -22,12 +22,15 @@ from dynamic_island import DynamicIslandWindow
 from floating_dock import AppPickerDialog, ClipboardPopoverWindow, FloatingDockWindow
 from glass_widgets import GlassWidgetsWindow
 from media_control import SmtcController
+from onboarding_tour import OnboardingTourDialog
 from quick_search import QuickNotesPopover, QuickSearchWindow
 from screen_tools import ScreenColorPickerOverlay, ScreenSnipOverlay
 from settings_dialog import VesperSettingsDialog, WeatherLocationDialog
 from settings_store import load_settings, save_settings
 from system_monitor import SystemMonitor
 import theme
+from updater import UpdateCheckThread, UpdateDialog, relaunch_vesper
+from version import APP_VERSION
 from weather_service import WeatherService
 from win32_native import (
     MasterVolumeController,
@@ -179,9 +182,14 @@ class VesperShell:
         self._timer.start()
 
         self._last_todo_notify_sig = None
+        self._restart_after_exit = False
+        self._update_thread = None
+        self._tour_dlg = None
         QTimer.singleShot(120, self._prime_initial_state)
         QTimer.singleShot(350, self._finish_startup_sync)
+        QTimer.singleShot(900, self._maybe_start_onboarding_tour)
         QTimer.singleShot(3500, lambda: self._check_todo_deadlines(force=False))
+        QTimer.singleShot(4500, self._maybe_check_updates_auto)
         QTimer.singleShot(6000, self._reclaim_memory)
 
     def _reclaim_memory(self):
@@ -283,6 +291,12 @@ class VesperShell:
         act_reset = QAction("Reset Posisi Widgets")
         act_reset.triggered.connect(self._widgets.reset_position)
 
+        act_tour = QAction("Tour Pengenalan Vesper")
+        act_tour.triggered.connect(self.start_onboarding_tour)
+
+        act_upd = QAction(f"Cek Pembaruan (v{APP_VERSION})...")
+        act_upd.triggered.connect(self.check_updates_manual)
+
         act_exit = QAction("Keluar Vesper")
         act_exit.triggered.connect(self.shutdown)
 
@@ -298,6 +312,9 @@ class VesperShell:
         menu.addAction(act_audio)
         menu.addAction(act_music)
         menu.addAction(act_reset)
+        menu.addSeparator()
+        menu.addAction(act_tour)
+        menu.addAction(act_upd)
         menu.addSeparator()
         menu.addAction(act_exit)
 
@@ -383,7 +400,13 @@ class VesperShell:
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
             self._settings_dlg.activateWindow()
             return
-        dlg = VesperSettingsDialog(self._settings, AppPickerDialog, self._apply_preferences)
+        dlg = VesperSettingsDialog(
+            self._settings,
+            AppPickerDialog,
+            self._apply_preferences,
+            on_check_updates=self.check_updates_manual,
+            on_start_tour=self.start_onboarding_tour,
+        )
         self._settings_dlg = dlg
         try:
             dlg.exec()
@@ -391,6 +414,72 @@ class VesperShell:
             self._settings_dlg = None
             dlg.deleteLater()
             QTimer.singleShot(250, self._reclaim_memory)
+
+    def _maybe_start_onboarding_tour(self):
+        if not self._settings.get("onboarding_done", False):
+            self.start_onboarding_tour()
+
+    def start_onboarding_tour(self):
+        if self._tour_dlg is not None and self._tour_dlg.isVisible():
+            self._tour_dlg.activateWindow()
+            return
+
+        def _mark_tour_done():
+            if not self._settings.get("onboarding_done", False):
+                self._settings["onboarding_done"] = True
+                save_settings(self._settings)
+
+        dlg = OnboardingTourDialog(
+            on_finish=_mark_tour_done,
+            on_open_settings=lambda: QTimer.singleShot(120, self.open_settings),
+        )
+        self._tour_dlg = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._tour_dlg = None
+            dlg.deleteLater()
+
+    def _maybe_check_updates_auto(self):
+        if not self._settings.get("auto_check_updates", True):
+            return
+        self._start_update_check(silent=True)
+
+    def check_updates_manual(self):
+        self._start_update_check(silent=False)
+
+    def _start_update_check(self, silent: bool = True):
+        if self._update_thread is not None and self._update_thread.isRunning():
+            return
+        worker = UpdateCheckThread(self._app)
+        self._update_thread = worker
+        worker.finished_check.connect(lambda info, s=silent: self._on_update_checked(info, s))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_update_checked(self, info: dict, silent: bool):
+        self._update_thread = None
+        if not info.get("ok"):
+            if not silent:
+                QMessageBox.information(None, "Pembaruan Vesper", info.get("error") or "Gagal memeriksa pembaruan.")
+            return
+        if not info.get("has_update"):
+            if not silent:
+                QMessageBox.information(
+                    None,
+                    "Pembaruan Vesper",
+                    f"Vesper v{APP_VERSION} sudah merupakan versi terbaru.",
+                )
+            return
+        dlg = UpdateDialog(info, _APP_DIR, on_restart_ready=self._restart_after_update)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def _restart_after_update(self):
+        self._restart_after_exit = True
+        self.shutdown()
 
     def _sync_win_taskbar_autohide(self):
         want_hide = bool(self._settings.get("show_dock", True)) and bool(self._settings.get("dock_auto_hide_win_taskbar", True))
@@ -612,6 +701,7 @@ def main():
     mutex, is_first = acquire_single_instance_mutex()
     if not is_first:
         sys.exit(0)
+    should_relaunch = False
     try:
         try:
             ctypes.WinDLL("shell32.dll", winmode=0x00000800).SetCurrentProcessExplicitAppUserModelID("Vesper.Desktop.Shell")
@@ -623,9 +713,16 @@ def main():
         app.setApplicationName("Vesper")
         app.setApplicationDisplayName("Vesper")
         _shell = VesperShell(app)
-        sys.exit(app.exec())
+        exit_code = app.exec()
+        should_relaunch = bool(getattr(_shell, "_restart_after_exit", False))
     finally:
         release_mutex(mutex)
+    if should_relaunch:
+        try:
+            relaunch_vesper(_APP_DIR)
+        except Exception:
+            pass
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

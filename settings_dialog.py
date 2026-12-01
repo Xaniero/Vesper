@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from security_policy import is_safe_local_executable
+from version import APP_VERSION
 from settings_store import (
     detect_default_music_player,
     export_profile_to_file,
@@ -356,7 +357,7 @@ class VesperSettingsDialog(QDialog):
         ("panduan", "Panduan", "book", "Panduan Penggunaan Vesper", "Panduan singkat fitur Vesper serta tombol Mode Hemat untuk PC spek rendah."),
     )
 
-    def __init__(self, settings: dict, app_picker_cls, on_apply, parent=None):
+    def __init__(self, settings: dict, app_picker_cls, on_apply, on_check_updates=None, on_start_tour=None, parent=None):
         super().__init__(parent)
         self._settings = settings
         self._original_snapshot = copy.deepcopy(settings)
@@ -364,6 +365,8 @@ class VesperSettingsDialog(QDialog):
         self._saved_cleanly = False
         self._app_picker_cls = app_picker_cls
         self._on_apply = on_apply
+        self._on_check_updates = on_check_updates
+        self._on_start_tour = on_start_tour
         self._checkboxes = {}
         self._preset_btns = {}
         self._nav_btns = {}
@@ -690,6 +693,27 @@ class VesperSettingsDialog(QDialog):
         self._add_toggle(col, "show_widgets", "Glass Widgets", "Widget jam, cuaca, monitor sistem, media, dan kalender To-Do melayang.")
         self._add_toggle(col, "auto_hide_fullscreen", "Sembunyikan Saat Fullscreen", "Otomatis menyembunyikan overlay saat bermain game atau menonton video penuh.")
         self._add_toggle(col, "autostart_enabled", "Jalankan Otomatis Saat Windows Menyala", "Menaruh pintasan ringan di folder Startup Windows (tanpa perlu izin Administrator).")
+
+        col.addWidget(self._make_hairline())
+        col.addWidget(self._make_section_heading(f"Pembaruan & Panduan (Vesper v{APP_VERSION})"))
+        self._add_toggle(col, "auto_check_updates", "Cek Pembaruan Otomatis Saat Mulai", "Memeriksa rilis terbaru Vesper dari GitHub secara senyap di latar belakang.")
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(8)
+        btn_check_upd = QPushButton("Cek Pembaruan Sekarang")
+        btn_check_upd.setCursor(Qt.PointingHandCursor)
+        btn_check_upd.setStyleSheet(self._btn_css())
+        btn_check_upd.clicked.connect(self._trigger_check_updates)
+
+        btn_tour = QPushButton("Ulangi Tour Pengenalan")
+        btn_tour.setCursor(Qt.PointingHandCursor)
+        btn_tour.setStyleSheet(self._btn_css())
+        btn_tour.clicked.connect(self._trigger_start_tour)
+
+        upd_row.addWidget(btn_check_upd)
+        upd_row.addWidget(btn_tour)
+        upd_row.addStretch(1)
+        col.addLayout(upd_row)
 
         col.addWidget(self._make_hairline())
         col.addWidget(self._make_section_heading("Browser Utama untuk Shortcut Link"))
@@ -1570,6 +1594,15 @@ class VesperSettingsDialog(QDialog):
             f"background: transparent; border: none; color: {theme.t('ok') if ok else theme.t('danger')}; font-size: 10.5px; font-weight: 600;"
         )
         self._profile_status_lbl.show()
+
+    def _trigger_check_updates(self):
+        if callable(self._on_check_updates):
+            self._on_check_updates()
+
+    def _trigger_start_tour(self):
+        if callable(self._on_start_tour):
+            self.accept()
+            self._on_start_tour()
 
     def _sync_controls_from_settings(self):
         prev_init = self._initializing

@@ -30,10 +30,11 @@ Vesper menggabungkan kontrol musik dan lirik sinkron, dock peluncur aplikasi mel
 - Ukuran font seluruh widget menyesuaikan secara proporsional saat widget diperbesar atau diperkecil.
 - Dilengkapi **Quick Color Picker** dan **Screen Snip** untuk kebutuhan kerja harian.
 
-### 4. Ringan & Mudah Dibagikan
-- Optimasi memori dengan batas cache gambar, pembersihan piksel layar saat idle, serta trim working set berkala.
-- **Ekspor & Impor Profil (`.json`)** untuk memindahkan tema, warna aksen, dan tata letak widget antar perangkat.
-- Opsi **Jalankan Otomatis Saat Windows Menyala** langsung lewat shortcut `pythonw.exe` tanpa skrip VBS.
+### 4. Ringan, Auto-Update & Tour Pengguna Baru
+- **Tour Interaktif Pertama Kali:** Panduan langkah demi langkah 5 tahap otomatis tampil saat pertama kali dibuka (bisa dilewati atau diulang kapan saja lewat Pengaturan -> Umum atau System Tray).
+- **Auto-Update 1 Klik:** Vesper memeriksa rilis terbaru di GitHub secara berkala dan memperbarui file aplikasi tanpa menghapus pengaturan maupun runtime Python Anda.
+- **Migrasi Otomatis dari Vela:** Pengguna lama Vela otomatis mendapatkan salinan tema, widget, dan daftar To-Do mereka saat pertama kali menjalankan Vesper.
+- **Ekspor & Impor Profil (`.json`)** serta opsi **Jalankan Otomatis Saat Windows Menyala** langsung lewat shortcut `pythonw.exe` tanpa skrip VBS.
 
 ---
 

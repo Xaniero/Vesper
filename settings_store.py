@@ -1,9 +1,11 @@
 import getpass
 import json
 import os
+import shutil
 from security_policy import is_safe_aumid, is_safe_local_executable, is_safe_web_url, validate_hex_color
 
 APP_DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Vesper")
+LEGACY_VELA_DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "VelaLiquid")
 SETTINGS_PATH = os.path.join(APP_DATA_DIR, "settings.json")
 ICON_CACHE_DIR = os.path.join(APP_DATA_DIR, "icon_cache")
 CLIP_CACHE_DIR = os.path.join(APP_DATA_DIR, "clip_cache")
@@ -94,6 +96,8 @@ def default_settings():
         "show_dock": True,
         "show_widgets": True,
         "autostart_enabled": False,
+        "auto_check_updates": True,
+        "onboarding_done": False,
         "preferred_browser_name": "",
         "preferred_browser_path": "",
         "auto_hide_fullscreen": True,
@@ -163,7 +167,26 @@ def default_settings():
     }
 
 
+def _migrate_legacy_vela_data_if_needed():
+    if os.path.isfile(SETTINGS_PATH):
+        return
+    legacy_settings = os.path.join(LEGACY_VELA_DATA_DIR, "settings.json")
+    if not os.path.isfile(legacy_settings):
+        return
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        shutil.copy2(legacy_settings, SETTINGS_PATH)
+        for sub in ("icon_cache", "clip_cache"):
+            src_sub = os.path.join(LEGACY_VELA_DATA_DIR, sub)
+            dst_sub = os.path.join(APP_DATA_DIR, sub)
+            if os.path.isdir(src_sub) and not os.path.exists(dst_sub):
+                shutil.copytree(src_sub, dst_sub)
+    except OSError:
+        pass
+
+
 def load_settings():
+    _migrate_legacy_vela_data_if_needed()
     defaults = default_settings()
     if not os.path.isfile(SETTINGS_PATH):
         save_settings(defaults)
@@ -417,7 +440,8 @@ def import_profile_from_file(target_settings: dict, file_path: str):
     try:
         with open(file_path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
-        if not isinstance(raw, dict) or raw.get("vesper_profile_version") != 1 or not isinstance(raw.get("settings"), dict):
+        valid_ver = raw.get("vesper_profile_version") == 1 or raw.get("vela_profile_version") == 1
+        if not isinstance(raw, dict) or not valid_ver or not isinstance(raw.get("settings"), dict):
             return False, "Format file bukan profil Vesper v1 (.json)."
         incoming = raw["settings"]
         defaults = default_settings()

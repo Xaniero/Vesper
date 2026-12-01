@@ -1,0 +1,33 @@
+name: Release Vesper
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build release archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          STAGE="Vesper-${TAG}"
+          mkdir -p "${STAGE}"
+          cp -r assets *.py *.pyw *.bat *.ico requirements.txt README.md LICENSE "${STAGE}/"
+          zip -r "Vesper-${TAG}.zip" "${STAGE}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "${TAG}" "Vesper-${TAG}.zip" \
+            --title "Vesper ${TAG}" \
+            --generate-notes
