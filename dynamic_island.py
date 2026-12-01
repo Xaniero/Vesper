@@ -1,0 +1,1900 @@
+from datetime import datetime
+import math
+import os
+import time
+from PySide6.QtCore import QEasingCurve, QFileInfo, QMimeData, QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QConicalGradient, QDrag, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileIconProvider,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from audio_control import get_active_audio_app_name
+from clipboard_store import IMAGE_EXTS
+from media_control import format_duration
+from settings_store import save_settings
+import theme
+from win32_native import hide_from_alt_tab, raise_window_topmost
+
+HANDLE_W, HANDLE_H = 116, 16
+IDLE_COLLAPSED_W, IDLE_COLLAPSED_H = 122, 32
+MEDIA_COLLAPSED_W, MEDIA_COLLAPSED_H = 318, 38
+EXPANDED_DUAL_W = 556
+EXPANDED_SINGLE_W = 404
+EXPANDED_MEDIA_H = 216
+EXPANDED_CLIP_H = 246
+EXPANDED_IDLE_H = 212
+AUDIO_PEAK_THRESHOLD = 0.003
+AUDIO_HOLD_SECONDS = 5.0
+
+
+def _format_speed(bps: float) -> str:
+    if bps >= 1024.0 * 1024.0:
+        return f"{bps / (1024.0 * 1024.0):.1f} MB/s"
+    if bps >= 1024.0:
+        return f"{bps / 1024.0:.0f} KB/s"
+    return "0.0 MB/s"
+
+
+class IslandCapsuleFrame(QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._radius = 26.0
+        self._transparent = False
+        self._drop_glow = False
+        self._surface_style = "solid"
+        self._bg_color_hex = ""
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def set_surface(self, surface_style: str, bg_color_hex: str = ""):
+        self._surface_style = "glass" if surface_style == "glass" else "solid"
+        self._bg_color_hex = (bg_color_hex or "").strip()
+        self.update()
+
+    def configure(self, radius: float, transparent: bool, drop_glow: bool = False):
+        self._radius = float(radius)
+        self._transparent = bool(transparent)
+        self._drop_glow = bool(drop_glow)
+        self.update()
+
+    def resolved_base_rgb(self):
+        if self._bg_color_hex:
+            c = QColor(self._bg_color_hex)
+            if c.isValid():
+                return c.red(), c.green(), c.blue()
+        if self._surface_style == "glass":
+            return theme.t("surface_rgb")
+        return (8, 10, 12)
+
+    def is_light_surface(self) -> bool:
+        r, g, b = self.resolved_base_rgb()
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        return lum > 158
+
+    def paintEvent(self, event):
+        if self._transparent:
+            return
+        w, h = float(self.width()), float(self.height())
+        if w < 4 or h < 4:
+            return
+        rad = min(self._radius, h / 2.0, w / 2.0)
+        acc = QColor(theme.t("accent"))
+        acc_soft = QColor(theme.t("accent_soft"))
+        r, g, b = self.resolved_base_rgb()
+        is_glass = (self._surface_style == "glass")
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+
+        rect = QRectF(1.2, 1.2, w - 2.4, h - 2.4)
+        path = QPainterPath()
+        path.addRoundedRect(rect, rad, rad)
+
+        bg = QLinearGradient(0, 0, 0, h)
+        if is_glass:
+            base_a = max(126, min(246, int(theme.t("glass_alpha")) + 4))
+            bg.setColorAt(0.0, QColor(min(255, r + 16), min(255, g + 18), min(255, b + 20), min(250, base_a + 12)))
+            bg.setColorAt(0.48, QColor(r, g, b, base_a))
+            bg.setColorAt(1.0, QColor(max(0, r - 6), max(0, g - 6), max(0, b - 6), min(252, base_a + 18)))
+        else:
+            bg.setColorAt(0.0, QColor(min(255, r + 8), min(255, g + 8), min(255, b + 8), 252))
+            bg.setColorAt(0.55, QColor(r, g, b, 254))
+            bg.setColorAt(1.0, QColor(max(0, r - 6), max(0, g - 6), max(0, b - 6), 255))
+        p.fillPath(path, bg)
+
+        if theme.t("glass_sheen"):
+            p.save()
+            p.setClipPath(path)
+            if is_glass:
+                sheen = QLinearGradient(0, 0, 0, h * 0.48)
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 48 if self._drop_glow else 38))
+                sheen.setColorAt(0.42, QColor(255, 255, 255, 10))
+                sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.fillRect(QRectF(0, 0, w, h * 0.48), sheen)
+
+                glow = QRadialGradient(QPointF(w * 0.5, 0.0), max(w * 0.46, 72.0))
+                glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 46 if self._drop_glow else 24))
+                glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+                p.fillRect(QRectF(0, 0, w, h), glow)
+            else:
+                sheen = QLinearGradient(0, 0, 0, h * 0.34)
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 24))
+                sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.fillRect(QRectF(0, 0, w, h * 0.34), sheen)
+            p.restore()
+
+        p.setBrush(Qt.NoBrush)
+        if is_glass and not self._drop_glow:
+            rim = QLinearGradient(0, 0, 0, h)
+            rim.setColorAt(0.0, QColor(255, 255, 255, 118))
+            rim.setColorAt(0.5, QColor(acc.red(), acc.green(), acc.blue(), 135))
+            rim.setColorAt(1.0, QColor(acc_soft.red(), acc_soft.green(), acc_soft.blue(), 95))
+            p.setPen(QPen(rim, 1.35))
+        else:
+            rim = QLinearGradient(0, 0, w, h)
+            rim_a = 245 if self._drop_glow else 210
+            rim.setColorAt(0.0, QColor(acc_soft.red(), acc_soft.green(), acc_soft.blue(), rim_a))
+            rim.setColorAt(0.5, QColor(acc.red(), acc.green(), acc.blue(), rim_a))
+            rim.setColorAt(1.0, QColor(acc_soft.red(), acc_soft.green(), acc_soft.blue(), rim_a))
+            p.setPen(QPen(rim, 1.8 if self._drop_glow else 1.5))
+        p.drawPath(path)
+        p.end()
+
+
+class VinylDiscOrb(QWidget):
+    def __init__(self, size: int = 24):
+        super().__init__()
+        self.setFixedSize(size, size)
+        self._angle = 0.0
+        self._playing = False
+        self._cover = None
+        self._cover_key = ""
+        self._timer = QTimer(self)
+        self._timer.setInterval(180)
+        self._timer.timeout.connect(self._tick)
+
+    def set_cover_bytes(self, data: bytes, cache_key: str):
+        if cache_key == self._cover_key:
+            return
+        self._cover_key = cache_key
+        if data:
+            pix = QPixmap()
+            if pix.loadFromData(data):
+                s = self.width() * 2
+                self._cover = pix.scaled(s, s, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                self._timer.stop()
+                self.update()
+                return
+        self._cover = None
+        if self._playing:
+            self._timer.start()
+        self.update()
+
+    def set_playing(self, playing: bool):
+        if self._playing != playing:
+            self._playing = playing
+            if playing and self._cover is None:
+                self._timer.start()
+            else:
+                self._timer.stop()
+                self.update()
+
+    def _tick(self):
+        self._angle = (self._angle + 18.0) % 360.0
+        self.update()
+
+    def paintEvent(self, event):
+        s = float(self.width())
+        cx, cy = s / 2.0, s / 2.0
+        acc = QColor(theme.t("accent"))
+        acc_soft = QColor(theme.t("accent_soft"))
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        if self._cover is not None:
+            r = s * 0.24
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(1.0, 1.0, s - 2.0, s - 2.0), r, r)
+            p.setClipPath(clip)
+            p.drawPixmap(QRectF(1.0, 1.0, s - 2.0, s - 2.0), self._cover, QRectF(0, 0, self._cover.width(), self._cover.height()))
+            p.setClipping(False)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+            p.drawRoundedRect(QRectF(1.0, 1.0, s - 2.0, s - 2.0), r, r)
+            p.end()
+            return
+
+        grad = QConicalGradient(QPointF(cx, cy), self._angle)
+        grad.setColorAt(0.0, acc)
+        grad.setColorAt(0.5, acc_soft)
+        grad.setColorAt(1.0, acc)
+
+        p.setBrush(QColor(16, 19, 22))
+        p.setPen(QPen(grad, max(1.6, s * 0.085)))
+        pad = max(1.5, s * 0.08)
+        p.drawEllipse(QRectF(pad, pad, s - 2 * pad, s - 2 * pad))
+
+        p.setPen(QPen(QColor(255, 255, 255, 38), 0.9))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), s * 0.28, s * 0.28)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(acc if self._playing else QColor(148, 163, 184))
+        p.drawEllipse(QPointF(cx, cy), s * 0.12, s * 0.12)
+        p.end()
+
+
+class LiveSpectrumWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(26, 18)
+        self._phase = 0.0
+        self._energy = 0.55
+        self._active = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(180)
+        self._timer.timeout.connect(self._step)
+
+    def set_active(self, active: bool, energy: float = 0.6):
+        self._energy = max(0.32, min(1.0, energy))
+        if self._active != active:
+            self._active = active
+            if active:
+                self._timer.start()
+            else:
+                self._timer.stop()
+                self.update()
+
+    def _step(self):
+        self._phase += 0.78
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+
+        acc = QColor(theme.t("accent"))
+        acc_soft = QColor(theme.t("accent_soft"))
+        grad = QLinearGradient(0, 0, 26, 18)
+        grad.setColorAt(0.0, acc)
+        grad.setColorAt(1.0, acc_soft)
+        p.setBrush(grad if self._active else QColor(theme.t("text_muted")))
+
+        bar_w = 2.8
+        gap = 2.4
+        offsets = (0.0, 1.3, 2.6, 3.9, 5.2)
+        for i, off in enumerate(offsets):
+            wave = 0.28 + 0.72 * abs(math.sin(self._phase + off)) if self._active else 0.20
+            h = max(3.0, 15.5 * wave * self._energy)
+            x = i * (bar_w + gap)
+            y = (18.0 - h) / 2.0
+            p.drawRoundedRect(QRectF(x, y, bar_w, h), 1.4, 1.4)
+        p.end()
+
+
+class CenterHairlineDivider(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._light_bg = False
+        self.setFixedWidth(3)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def set_light_surface(self, is_light: bool):
+        self._light_bg = bool(is_light)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        h = float(self.height())
+        if h <= 16:
+            p.end()
+            return
+        y1 = h * 0.22
+        y2 = h * 0.78
+        c = 15 if self._light_bg else 255
+        grad = QLinearGradient(0.0, y1, 0.0, y2)
+        grad.setColorAt(0.0, QColor(c, c, c, 0))
+        grad.setColorAt(0.24, QColor(c, c, c, 68))
+        grad.setColorAt(0.76, QColor(c, c, c, 68))
+        grad.setColorAt(1.0, QColor(c, c, c, 0))
+        pen = QPen(grad, 1.0)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(1.5, y1), QPointF(1.5, y2))
+        p.end()
+
+
+class ClickableSeekSlider(QSlider):
+    def __init__(self, on_jump):
+        super().__init__(Qt.Horizontal)
+        self._on_jump = on_jump
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isEnabled() and self.width() > 4:
+            ratio = max(0.0, min(1.0, event.position().x() / float(self.width())))
+            val = int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+            self.setValue(val)
+            if self._on_jump:
+                self._on_jump(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class DraggableClipButton(QPushButton):
+    def __init__(self, item: dict, on_click_copy, on_drag_state=None):
+        super().__init__(item.get("label", "Item"))
+        self._item = item
+        self._on_click_copy = on_click_copy
+        self._on_drag_state = on_drag_state
+        self._press_pos = None
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip("Klik: salin ke Clipboard | Tarik (Drag): lepas langsung ke WhatsApp / Explorer / aplikasi lain")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_pos is None or not (event.buttons() & Qt.LeftButton):
+            return
+        if (event.position().toPoint() - self._press_pos).manhattanLength() < 7:
+            return
+        self._press_pos = None
+        kind = self._item.get("kind", "text")
+        content = self._item.get("content", "")
+        mime = QMimeData()
+        pix = None
+        if kind in ("file", "image") and os.path.exists(content):
+            mime.setUrls([QUrl.fromLocalFile(content)])
+            mime.setText(content)
+            if kind == "image" or os.path.splitext(content)[1].lower() in IMAGE_EXTS:
+                raw = QPixmap(content)
+                if not raw.isNull():
+                    pix = raw.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        elif kind == "text" and content:
+            mime.setText(content)
+        else:
+            return
+
+        if self._on_drag_state:
+            self._on_drag_state(True)
+        try:
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            if pix is not None:
+                drag.setPixmap(pix)
+                drag.setHotSpot(QPoint(pix.width() // 2, pix.height() // 2))
+            drag.exec(Qt.CopyAction)
+        finally:
+            if self._on_drag_state:
+                self._on_drag_state(False)
+
+    def mouseReleaseEvent(self, event):
+        was_click = self._press_pos is not None and event.button() == Qt.LeftButton
+        self._press_pos = None
+        super().mouseReleaseEvent(event)
+        if was_click and self._on_click_copy:
+            self._on_click_copy(self._item)
+
+
+class AppleMusicLyricsView(QWidget):
+    def __init__(self, settings: dict, on_click_ts, parent=None):
+        super().__init__(parent)
+        self._settings = settings
+        self._on_click_ts = on_click_ts
+        self._lines = []
+        self._light_bg = False
+        self._track_key = ""
+        self._placeholder_title = "Menunggu lirik lagu..."
+        self._placeholder_sub = ""
+        self._base_pos = 0.0
+        self._base_ts = time.monotonic()
+        self._duration = 0.0
+        self._is_playing = False
+        self._active_idx = -1
+        self._scroll_y = 0.0
+        self._target_scroll_y = 0.0
+        self._manual_scroll = False
+        self._hover_idx = -1
+        self._hitboxes = []
+        self._expanded_active = False
+
+        self.setMouseTracking(True)
+        self.setMinimumHeight(110)
+
+        self._tick = QTimer(self)
+        self._tick.setInterval(33)
+        self._tick.timeout.connect(self._on_frame)
+
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.setInterval(4000)
+        self._resume_timer.timeout.connect(self._resume_auto_follow)
+
+    def set_expanded_active(self, active: bool):
+        self._expanded_active = bool(active)
+        self._sync_timer()
+
+    def set_placeholder(self, title: str, sub: str = ""):
+        self._lines = []
+        self._track_key = ""
+        self._active_idx = -1
+        self._placeholder_title = title
+        self._placeholder_sub = sub
+        self._hitboxes = []
+        self._hover_idx = -1
+        self._sync_timer()
+        self.update()
+
+    def set_lyrics_state(self, track_key: str, synced_lines: list, pos_sec: float, dur_sec: float, is_playing: bool):
+        changed_track = (track_key != self._track_key or len(synced_lines) != len(self._lines))
+        if changed_track:
+            self._track_key = track_key
+            self._lines = list(synced_lines or [])
+            self._manual_scroll = False
+            self._active_idx = -1
+        self._base_pos = max(0.0, float(pos_sec or 0.0))
+        self._base_ts = time.monotonic()
+        self._duration = max(0.0, float(dur_sec or 0.0))
+        self._is_playing = bool(is_playing)
+        self._recompute_active_and_target(snap_scroll=(changed_track or not self._settings.get("lyrics_animations", True)))
+        self._sync_timer()
+        self.update()
+
+    def jump_preview_position(self, sec: float):
+        self._base_pos = max(0.0, float(sec))
+        self._base_ts = time.monotonic()
+        self._manual_scroll = False
+        self._resume_timer.stop()
+        self._recompute_active_and_target(snap_scroll=not self._settings.get("lyrics_animations", True))
+        self._sync_timer()
+        self.update()
+
+    def _live_pos(self) -> float:
+        pos = self._base_pos
+        if self._is_playing:
+            pos += max(0.0, time.monotonic() - self._base_ts)
+        if self._duration > 0.0:
+            pos = min(self._duration, pos)
+        return pos
+
+    def _wrap_text(self, text: str, fm: QFontMetrics, max_w: int):
+        words = (text or "").split()
+        if not words:
+            return [""]
+        rows = []
+        cur = words[0]
+        for w in words[1:]:
+            cand = f"{cur} {w}"
+            if fm.horizontalAdvance(cand) <= max_w:
+                cur = cand
+            else:
+                rows.append(cur)
+                cur = w
+        rows.append(cur)
+        return rows[:3]
+
+    def _compute_layout(self, width: int):
+        max_w = max(80, width - 12)
+        f_act = QFont(theme.FONT_UI, 10)
+        f_act.setPixelSize(13)
+        f_act.setWeight(QFont.Bold)
+        f_dim = QFont(theme.FONT_UI, 10)
+        f_dim.setPixelSize(11)
+        f_dim.setWeight(QFont.Medium)
+        fm_act = QFontMetrics(f_act)
+        fm_dim = QFontMetrics(f_dim)
+
+        entries = []
+        y = 0.0
+        for i, (ts, text) in enumerate(self._lines):
+            is_act = (i == self._active_idx)
+            fm = fm_act if is_act else fm_dim
+            wrapped = self._wrap_text(text, fm, max_w)
+            line_h = fm.height() + 2
+            block_h = len(wrapped) * line_h
+            entries.append({
+                "idx": i,
+                "ts": ts,
+                "text": text,
+                "wrapped": wrapped,
+                "is_act": is_act,
+                "y": y,
+                "h": block_h,
+                "line_h": line_h,
+            })
+            y += block_h + (11.0 if is_act else 9.0)
+        return entries, y, f_act, f_dim, fm_act, fm_dim
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._lines and not self._manual_scroll:
+            self._recompute_active_and_target(snap_scroll=True)
+
+    def _recompute_active_and_target(self, snap_scroll: bool = False):
+        if not self._lines:
+            self._active_idx = -1
+            return
+        pos = self._live_pos()
+        idx = -1
+        for i, (ts, _txt) in enumerate(self._lines):
+            if ts <= pos + 0.18:
+                idx = i
+            else:
+                break
+        if idx < 0:
+            idx = 0
+        self._active_idx = idx
+        if not self._manual_scroll:
+            eff_w = self.width() if 120 <= self.width() <= 400 else 236
+            eff_h = self.height() if 80 <= self.height() <= 260 else 148
+            entries, _total_h, *_ = self._compute_layout(eff_w)
+            if 0 <= idx < len(entries):
+                ent = entries[idx]
+                center_y = ent["y"] + ent["h"] * 0.5
+                self._target_scroll_y = center_y - eff_h * 0.48
+                if snap_scroll or abs(self._scroll_y - self._target_scroll_y) > 220:
+                    self._scroll_y = self._target_scroll_y
+
+    def _sync_timer(self):
+        anim_on = bool(self._settings.get("lyrics_animations", True))
+        need_anim = self._expanded_active and bool(self._lines) and anim_on and (
+            self._is_playing or abs(self._target_scroll_y - self._scroll_y) > 0.5
+        )
+        if need_anim:
+            if not self._tick.isActive():
+                self._tick.start()
+        else:
+            if self._tick.isActive():
+                self._tick.stop()
+
+    def _on_frame(self):
+        if not self._lines:
+            self._tick.stop()
+            return
+        self._recompute_active_and_target(snap_scroll=False)
+        diff = self._target_scroll_y - self._scroll_y
+        if abs(diff) > 0.35:
+            self._scroll_y += diff * 0.20
+        else:
+            self._scroll_y = self._target_scroll_y
+        self.update()
+        if not self._is_playing and abs(self._target_scroll_y - self._scroll_y) <= 0.35:
+            self._tick.stop()
+
+    def _resume_auto_follow(self):
+        self._manual_scroll = False
+        self._recompute_active_and_target(snap_scroll=not self._settings.get("lyrics_animations", True))
+        self._sync_timer()
+        self.update()
+
+    def wheelEvent(self, event):
+        if not self._lines:
+            return
+        dy = event.angleDelta().y()
+        if dy == 0:
+            return
+        self._manual_scroll = True
+        entries, total_h, *_ = self._compute_layout(max(160, self.width()))
+        min_s = -self.height() * 0.35
+        max_s = max(min_s, total_h - self.height() * 0.55)
+        self._target_scroll_y = max(min_s, min(max_s, self._target_scroll_y - (dy / 120.0) * 34.0))
+        if not self._settings.get("lyrics_animations", True):
+            self._scroll_y = self._target_scroll_y
+        self._resume_timer.start()
+        self._sync_timer()
+        self.update()
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        hit = -1
+        hit_ts = None
+        for rect, idx, ts in self._hitboxes:
+            if rect.contains(pos):
+                hit = idx
+                hit_ts = ts
+                break
+        if hit != self._hover_idx:
+            self._hover_idx = hit
+            click_ok = bool(self._settings.get("lyrics_click_seek", True))
+            if hit >= 0 and click_ok and hit_ts is not None:
+                self.setCursor(Qt.PointingHandCursor)
+                self.setToolTip(f"Klik untuk lompat ke {format_duration(hit_ts)}")
+            else:
+                self.setCursor(Qt.ArrowCursor)
+                self.setToolTip("")
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.setCursor(Qt.ArrowCursor)
+            self.setToolTip("")
+            self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._lines:
+            pos = event.position()
+            for rect, _idx, ts in self._hitboxes:
+                if rect.contains(pos) and ts is not None and self._on_click_ts:
+                    self._on_click_ts(ts)
+                    event.accept()
+                    return
+        super().mouseReleaseEvent(event)
+
+    def set_light_surface(self, is_light: bool):
+        self._light_bg = bool(is_light)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        w, h = self.width(), self.height()
+        fg = (14, 18, 24) if self._light_bg else (255, 255, 255)
+
+        if not self._lines:
+            f1 = QFont(theme.FONT_UI, 10)
+            f1.setPixelSize(13)
+            f1.setWeight(QFont.Bold)
+            p.setFont(f1)
+            p.setPen(QColor(fg[0], fg[1], fg[2], 215))
+            cy = h * 0.44 if self._placeholder_sub else h * 0.50
+            p.drawText(QRectF(2, cy - 18, w - 4, 24), Qt.AlignVCenter | Qt.AlignLeft, self._placeholder_title)
+            if self._placeholder_sub:
+                f2 = QFont(theme.FONT_UI, 10)
+                f2.setPixelSize(11)
+                p.setFont(f2)
+                p.setPen(QColor(fg[0], fg[1], fg[2], 125))
+                p.drawText(QRectF(2, cy + 6, w - 4, 24), Qt.AlignVCenter | Qt.AlignLeft, self._placeholder_sub)
+            p.end()
+            return
+
+        entries, _total_h, f_act, f_dim, fm_act, fm_dim = self._compute_layout(w)
+        anim_on = bool(self._settings.get("lyrics_animations", True))
+        pos = self._live_pos()
+
+        # Progress ratio (0..1) of the active lyric line for Apple Music fill sweep
+        sweep_ratio = 1.0
+        if anim_on and 0 <= self._active_idx < len(self._lines):
+            cur_ts = self._lines[self._active_idx][0]
+            if self._active_idx + 1 < len(self._lines):
+                nxt_ts = self._lines[self._active_idx + 1][0]
+            else:
+                nxt_ts = max(cur_ts + 4.0, self._duration)
+            span = max(0.65, min(14.0, nxt_ts - cur_ts))
+            sweep_ratio = max(0.0, min(1.0, (pos - cur_ts) / span))
+
+        acc = QColor(theme.t("accent"))
+        self._hitboxes = []
+
+        for ent in entries:
+            top_y = ent["y"] - self._scroll_y
+            bot_y = top_y + ent["h"]
+            if bot_y < -12 or top_y > h + 12:
+                continue
+
+            idx = ent["idx"]
+            is_act = ent["is_act"]
+            is_hov = (idx == self._hover_idx)
+            rect = QRectF(0, top_y - 2, w, ent["h"] + 4)
+            self._hitboxes.append((rect, idx, ent["ts"]))
+
+            if is_hov:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(fg[0], fg[1], fg[2], 20))
+                p.drawRoundedRect(QRectF(0, top_y - 2, w - 2, ent["h"] + 4), 7, 7)
+
+            if is_act:
+                p.setFont(f_act)
+                wrapped = ent["wrapped"]
+                line_h = ent["line_h"]
+                widths = [max(1, fm_act.horizontalAdvance(s)) for s in wrapped]
+                total_w = float(sum(widths))
+                filled_px = total_w * sweep_ratio
+
+                # 1. Base upcoming text (soft foreground)
+                p.setPen(QColor(fg[0], fg[1], fg[2], 96 if anim_on else 255))
+                for li, s in enumerate(wrapped):
+                    ly = top_y + li * line_h
+                    p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
+
+                # 2. Luminous swept active text (Apple Music left-to-right progress)
+                if anim_on and filled_px > 0.5:
+                    rem = filled_px
+                    for li, s in enumerate(wrapped):
+                        if rem <= 0:
+                            break
+                        sw = float(widths[li])
+                        clip_w = min(sw + 2.0, rem)
+                        ly = top_y + li * line_h
+                        p.save()
+                        p.setClipRect(QRectF(4, ly - 1, clip_w, line_h + 2))
+                        p.setPen(QColor(fg[0], fg[1], fg[2], 255))
+                        p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
+                        if rem < sw:
+                            glow = QLinearGradient(4 + clip_w - 14, 0, 4 + clip_w + 2, 0)
+                            glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+                            glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 88))
+                            p.setPen(Qt.NoPen)
+                            p.setBrush(glow)
+                            p.drawRect(QRectF(max(4.0, 4 + clip_w - 14), ly + line_h - 3, 14, 2.2))
+                        p.restore()
+                        rem -= sw
+            else:
+                dist = abs(idx - self._active_idx) if self._active_idx >= 0 else 1
+                edge_fade = 1.0
+                if top_y < 14:
+                    edge_fade = max(0.15, (top_y + 12.0) / 26.0)
+                elif bot_y > h - 14:
+                    edge_fade = max(0.15, (h - top_y) / 28.0)
+                base_alpha = 175 if is_hov else (108 if dist == 1 else (56 if dist == 2 else 30))
+                alpha = max(12, min(255, int(base_alpha * edge_fade)))
+                p.setFont(f_dim)
+                p.setPen(QColor(fg[0], fg[1], fg[2], alpha))
+                line_h = ent["line_h"]
+                for li, s in enumerate(ent["wrapped"]):
+                    ly = top_y + li * line_h
+                    p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
+
+        p.end()
+
+
+class DynamicIslandWindow(QWidget):
+    def __init__(self, settings: dict, volume_ctrl, smtc_ctrl, clipboard_shelf, on_jump_music, on_open_audio_hub, on_open_settings, on_quit, on_notify=None):
+        super().__init__(None)
+        self._settings = settings
+        self._volume = volume_ctrl
+        self._smtc = smtc_ctrl
+        self._clipboard = clipboard_shelf
+        self._on_jump_music = on_jump_music
+        self._on_open_audio_hub = on_open_audio_hub
+        self._on_open_settings = on_open_settings
+        self._on_quit = on_quit
+        self._on_notify = on_notify
+        self._icon_provider = QFileIconProvider()
+
+        self._pomo_total_sec = 25 * 60
+        self._pomo_remaining_sec = 25 * 60
+        self._pomo_running = False
+        self._pomo_is_break = False
+        self._pomo_timer = QTimer(self)
+        self._pomo_timer.setInterval(1000)
+        self._pomo_timer.timeout.connect(self._on_pomo_tick)
+
+        self._state = "handle" if settings.get("island_hidden_handle", False) else "collapsed"
+        self._tab = "media"
+        self._media_visible = False
+        self._is_playing = False
+        self._last_audio_ts = 0.0
+        self._last_peak = 0.0
+        self._seeking = False
+        self._current_media = None
+        self._sessions_list = []
+        self._press_y = None
+        self._drag_triggered = False
+        self._dragging_out = False
+        self._hovered = False
+        self._drop_hover = False
+        self._toast_text = ""
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._clear_toast)
+
+        self.setWindowTitle("Vesper Dynamic Island")
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAcceptDrops(True)
+        self.setFixedSize(EXPANDED_DUAL_W + 28, EXPANDED_CLIP_H + 18)
+
+        self._pill = IslandCapsuleFrame(self)
+        self._pill.setObjectName("islandPill")
+
+        self._stack = QStackedWidget(self._pill)
+        pill_layout = QVBoxLayout(self._pill)
+        pill_layout.setContentsMargins(0, 0, 0, 0)
+        pill_layout.addWidget(self._stack)
+
+        self._stack.addWidget(self._build_handle_bar())
+        self._stack.addWidget(self._build_collapsed())
+        self._stack.addWidget(self._build_expanded())
+
+        self._anim = QPropertyAnimation(self._pill, b"geometry", self)
+        self._anim.setDuration(260)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        self._clipboard.subscribe(self._rebuild_clipboard_view)
+        self.apply_theme()
+        self.apply_preferences()
+        self._apply_media_visibility(False, animate=False)
+        self._apply_state(self._state, animate=False, persist=False)
+        self._position_top_center()
+
+    def _build_handle_bar(self) -> QWidget:
+        w = QWidget()
+        w.setCursor(Qt.OpenHandCursor)
+        w.setToolTip("Tarik ke bawah atau klik untuk memunculkan Dynamic Island")
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 3, 0, 0)
+        lay.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
+        self._handle_line = QFrame()
+        self._handle_line.setFixedSize(76, 4)
+        lay.addWidget(self._handle_line)
+        return w
+
+    def _build_collapsed(self) -> QWidget:
+        w = QWidget()
+        w.setCursor(Qt.PointingHandCursor)
+        w.setToolTip("Klik untuk buka Media, Lirik & Clipboard | Tarik ke atas untuk sembunyikan | Drop file ke sini")
+        row = QHBoxLayout(w)
+        row.setContentsMargins(10, 4, 12, 4)
+        row.setSpacing(8)
+
+        self._dot = QLabel()
+        self._dot.setFixedSize(7, 7)
+        self._mini_disc = VinylDiscOrb(24)
+        self._track_lbl = QLabel("")
+        self._track_lbl.setMaximumWidth(176)
+        self._spectrum = LiveSpectrumWidget()
+        self._pomo_pill_lbl = QLabel("")
+        self._pomo_pill_lbl.hide()
+        self._clock_lbl = QLabel(datetime.now().strftime("%H:%M"))
+
+        row.addWidget(self._dot)
+        row.addWidget(self._mini_disc)
+        row.addWidget(self._track_lbl, 1)
+        row.addWidget(self._spectrum)
+        row.addWidget(self._pomo_pill_lbl)
+        row.addWidget(self._clock_lbl)
+        return w
+
+    def _build_expanded(self) -> QWidget:
+        w = QWidget()
+        col = QVBoxLayout(w)
+        col.setContentsMargins(18, 12, 18, 14)
+        col.setSpacing(8)
+
+        # Clean top telemetry & mode strip (inspired by Foto 2)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+
+        self._switch_btn = QPushButton("")
+        self._switch_btn.setCursor(Qt.PointingHandCursor)
+        self._switch_btn.setToolTip("Pilih sumber pemutar media lain")
+        self._switch_btn.clicked.connect(self._open_media_source_menu)
+        self._switch_btn.hide()
+
+        self._net_icon = QLabel()
+        self._net_lbl = QLabel("0.0 MB/s")
+
+        self._stat_track = QFrame()
+        self._stat_track.setFixedSize(72, 5)
+        self._stat_track.setStyleSheet("background: rgba(255,255,255,34); border: none; border-radius: 2px;")
+        self._stat_fill = QFrame(self._stat_track)
+        self._stat_fill.setGeometry(0, 0, 60, 5)
+
+        self._stat_pct = QLabel("100%")
+
+        self._pomo_toggle_btn = QPushButton()
+        self._pomo_toggle_btn.setFixedSize(26, 26)
+        self._pomo_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self._pomo_toggle_btn.setToolTip("Buka / Tutup Focus Timer (Pomodoro)")
+        self._pomo_toggle_btn.clicked.connect(self._toggle_pomo_mode)
+
+        self._clip_toggle_btn = QPushButton()
+        self._clip_toggle_btn.setFixedSize(26, 26)
+        self._clip_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self._clip_toggle_btn.setToolTip("Buka / Tutup Clipboard Shelf")
+        self._clip_toggle_btn.clicked.connect(self._toggle_clipboard_mode)
+
+        self._audio_hub_btn = QPushButton()
+        self._audio_hub_btn.setFixedSize(26, 26)
+        self._audio_hub_btn.setCursor(Qt.PointingHandCursor)
+        self._audio_hub_btn.setToolTip("Audio Hub: Headset, Mic & Volume Mixer")
+        self._audio_hub_btn.clicked.connect(self._on_open_audio_hub)
+
+        self._hide_btn = QPushButton()
+        self._hide_btn.setFixedSize(26, 26)
+        self._hide_btn.setCursor(Qt.PointingHandCursor)
+        self._hide_btn.setToolTip("Sembunyikan ke garis tipis di atas layar")
+        self._hide_btn.clicked.connect(lambda: self._apply_state("handle", animate=True, persist=True))
+
+        top.addWidget(self._switch_btn)
+        top.addStretch(1)
+        top.addWidget(self._net_icon)
+        top.addWidget(self._net_lbl)
+        top.addWidget(self._stat_track)
+        top.addWidget(self._stat_pct)
+        top.addSpacing(4)
+        top.addWidget(self._pomo_toggle_btn)
+        top.addWidget(self._clip_toggle_btn)
+        top.addWidget(self._audio_hub_btn)
+        top.addWidget(self._hide_btn)
+        col.addLayout(top)
+
+        self._toast_lbl = QLabel("")
+        self._toast_lbl.setAlignment(Qt.AlignCenter)
+        self._toast_lbl.hide()
+        col.addWidget(self._toast_lbl)
+
+        self._body_stack = QStackedWidget()
+        self._body_stack.addWidget(self._build_dual_media_lyrics_view())
+        self._body_stack.addWidget(self._build_clipboard_view())
+        self._body_stack.addWidget(self._build_pomodoro_view())
+        col.addWidget(self._body_stack, 1)
+        return w
+
+    def _build_dual_media_lyrics_view(self) -> QWidget:
+        w = QWidget()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(0, 2, 0, 0)
+        row.setSpacing(14)
+
+        # Left Column: Cover Art + Title/Artist + Progress/Seek + Controls
+        left = QVBoxLayout()
+        left.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        self._big_disc = VinylDiscOrb(56)
+        self._big_disc.setCursor(Qt.PointingHandCursor)
+        self._big_disc.setToolTip("Klik untuk membuka aplikasi pemutar musik")
+        self._big_disc.mouseReleaseEvent = lambda e: self._on_jump_music() if e.button() == Qt.LeftButton else None
+
+        meta = QVBoxLayout()
+        meta.setSpacing(2)
+        meta.addStretch(1)
+        self._exp_song = QLabel("Tidak ada lagu")
+        self._exp_artist = QLabel("Putar musik untuk memulai")
+        meta.addWidget(self._exp_song)
+        meta.addWidget(self._exp_artist)
+        meta.addStretch(1)
+
+        head.addWidget(self._big_disc)
+        head.addLayout(meta, 1)
+        left.addLayout(head)
+
+        self._seek_host = QWidget()
+        self._seek_host.setFixedHeight(22)
+        sh = QHBoxLayout(self._seek_host)
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.setSpacing(8)
+        self._pos_lbl = QLabel("-00:00")
+        self._pos_lbl.setFixedWidth(46)
+        self._pos_lbl.setMinimumHeight(16)
+        self._seek_slider = ClickableSeekSlider(self._on_seek_click_jump)
+        self._seek_slider.setRange(0, 1000)
+        self._seek_slider.setValue(0)
+        self._seek_slider.sliderPressed.connect(self._on_seek_press)
+        self._seek_slider.sliderMoved.connect(self._on_seek_move)
+        self._seek_slider.sliderReleased.connect(self._on_seek_release)
+        self._dur_lbl = QLabel("00:00")
+        self._dur_lbl.setFixedWidth(40)
+        self._dur_lbl.setMinimumHeight(16)
+        self._dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        sh.addWidget(self._pos_lbl)
+        sh.addWidget(self._seek_slider, 1)
+        sh.addWidget(self._dur_lbl)
+        left.addWidget(self._seek_host)
+
+        ctrls = QHBoxLayout()
+        ctrls.setSpacing(13)
+        self._mute_btn = self._transport_btn("volume", 14, self._toggle_mute, "Mute / Unmute Volume")
+        self._prev_btn = self._transport_btn("prev", 15, self._do_prev, "Sebelumnya")
+        self._play_btn = self._transport_btn("play", 18, self._do_toggle_play, "Putar / Jeda", primary=True)
+        self._next_btn = self._transport_btn("next", 15, self._do_next, "Berikutnya")
+        self._lyrics_toggle_btn = self._transport_btn("lyrics", 14, self._toggle_lyrics_panel, "Tampilkan / Sembunyikan Lirik")
+        self._jump_btn = self._transport_btn("external", 13, self._on_jump_music, "Buka Aplikasi Pemutar Musik")
+        ctrls.addStretch(1)
+        ctrls.addWidget(self._mute_btn)
+        ctrls.addWidget(self._prev_btn)
+        ctrls.addWidget(self._play_btn)
+        ctrls.addWidget(self._next_btn)
+        ctrls.addWidget(self._lyrics_toggle_btn)
+        ctrls.addWidget(self._jump_btn)
+        ctrls.addStretch(1)
+        left.addLayout(ctrls)
+
+        self._lyrics_divider = CenterHairlineDivider()
+
+        # Right Column: Live 3-Line Synced Lyrics (or scrollable plain lyrics)
+        self._lyrics_col_host = QWidget()
+        rc = QVBoxLayout(self._lyrics_col_host)
+        rc.setContentsMargins(0, 0, 0, 0)
+        rc.setSpacing(0)
+
+        self._lyrics_view = AppleMusicLyricsView(self._settings, self._on_lyric_clicked)
+
+        self._lyrics_scroll = QScrollArea()
+        self._lyrics_scroll.setWidgetResizable(True)
+        self._lyrics_scroll.setFrameShape(QFrame.NoFrame)
+        self._lyrics_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._lyrics_scroll.setStyleSheet("background: transparent; border: none;")
+        self._lyrics_plain = QLabel("")
+        self._lyrics_plain.setWordWrap(True)
+        self._lyrics_plain.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self._lyrics_scroll.setWidget(self._lyrics_plain)
+        self._lyrics_scroll.hide()
+
+        rc.addWidget(self._lyrics_view, 1)
+        rc.addWidget(self._lyrics_scroll, 1)
+
+        row.addLayout(left, 52)
+        row.addWidget(self._lyrics_divider)
+        row.addWidget(self._lyrics_col_host, 48)
+        return w
+
+    def _build_clipboard_view(self) -> QWidget:
+        w = QWidget()
+        col = QVBoxLayout(w)
+        col.setContentsMargins(0, 2, 0, 0)
+        col.setSpacing(7)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self._clip_capture_btn = QPushButton("+ Simpan Clipboard Sekarang")
+        self._clip_capture_btn.setCursor(Qt.PointingHandCursor)
+        self._clip_capture_btn.clicked.connect(self._capture_clipboard)
+
+        self._clip_clear_btn = QPushButton("Bersihkan")
+        self._clip_clear_btn.setCursor(Qt.PointingHandCursor)
+        self._clip_clear_btn.clicked.connect(self._clipboard.clear_unpinned)
+
+        bar.addWidget(self._clip_capture_btn, 1)
+        bar.addWidget(self._clip_clear_btn)
+        col.addLayout(bar)
+
+        self._clip_scroll = QScrollArea()
+        self._clip_scroll.setWidgetResizable(True)
+        self._clip_scroll.setFrameShape(QFrame.NoFrame)
+        self._clip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._clip_scroll.setStyleSheet("background: transparent; border: none;")
+
+        self._clip_host = QWidget()
+        self._clip_host.setStyleSheet("background: transparent;")
+        self._clip_col = QVBoxLayout(self._clip_host)
+        self._clip_col.setContentsMargins(0, 0, 0, 0)
+        self._clip_col.setSpacing(5)
+        self._clip_scroll.setWidget(self._clip_host)
+        col.addWidget(self._clip_scroll, 1)
+        return w
+
+    def _build_pomodoro_view(self) -> QWidget:
+        w = QWidget()
+        col = QVBoxLayout(w)
+        col.setContentsMargins(4, 2, 4, 2)
+        col.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self._pomo_phase_lbl = QLabel("SESI FOKUS")
+        self._pomo_time_lbl = QLabel("25:00")
+        head.addWidget(self._pomo_phase_lbl)
+        head.addStretch(1)
+        head.addWidget(self._pomo_time_lbl)
+        col.addLayout(head)
+
+        presets_row = QHBoxLayout()
+        presets_row.setSpacing(6)
+        self._pomo_preset_btns = []
+        for label, mins, is_brk in (("15m", 15, False), ("25m", 25, False), ("45m", 45, False), ("5m Rehat", 5, True)):
+            pb = QPushButton(label)
+            pb.setCursor(Qt.PointingHandCursor)
+            pb.clicked.connect(lambda checked=False, m=mins, b=is_brk: self._set_pomo_preset(m, b))
+            self._pomo_preset_btns.append(pb)
+            presets_row.addWidget(pb, 1)
+        col.addLayout(presets_row)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self._pomo_start_btn = QPushButton("Mulai Fokus")
+        self._pomo_start_btn.setCursor(Qt.PointingHandCursor)
+        self._pomo_start_btn.clicked.connect(self._toggle_pomo_run)
+
+        self._pomo_reset_btn = QPushButton("Reset")
+        self._pomo_reset_btn.setCursor(Qt.PointingHandCursor)
+        self._pomo_reset_btn.clicked.connect(self._reset_pomo)
+
+        act_row.addWidget(self._pomo_start_btn, 1)
+        act_row.addWidget(self._pomo_reset_btn)
+        col.addLayout(act_row)
+        return w
+
+    def _format_pomo(self) -> str:
+        m = self._pomo_remaining_sec // 60
+        s = self._pomo_remaining_sec % 60
+        return f"{m:02d}:{s:02d}"
+
+    def _set_pomo_preset(self, mins: int, is_break: bool):
+        self._pomo_timer.stop()
+        self._pomo_running = False
+        self._pomo_is_break = is_break
+        self._pomo_total_sec = mins * 60
+        self._pomo_remaining_sec = mins * 60
+        self._refresh_pomo_ui()
+
+    def _toggle_pomo_run(self):
+        if self._pomo_running:
+            self._pomo_timer.stop()
+            self._pomo_running = False
+        else:
+            if self._pomo_remaining_sec <= 0:
+                self._pomo_remaining_sec = self._pomo_total_sec
+            self._pomo_running = True
+            self._pomo_timer.start()
+        self._refresh_pomo_ui()
+
+    def _reset_pomo(self):
+        self._pomo_timer.stop()
+        self._pomo_running = False
+        self._pomo_remaining_sec = self._pomo_total_sec
+        self._refresh_pomo_ui()
+
+    def _on_pomo_tick(self):
+        if self._pomo_remaining_sec > 0:
+            self._pomo_remaining_sec -= 1
+            self._refresh_pomo_ui()
+            return
+        self._pomo_timer.stop()
+        self._pomo_running = False
+        finished_break = self._pomo_is_break
+        self._pomo_is_break = not finished_break
+        self._pomo_total_sec = (5 * 60) if not finished_break else (25 * 60)
+        self._pomo_remaining_sec = self._pomo_total_sec
+        self._refresh_pomo_ui()
+        msg = "Waktu istirahat selesai! Siap fokus lagi." if finished_break else "Sesi fokus selesai! Saatnya istirahat 5 menit."
+        self.show_toast(msg)
+        if self._on_notify:
+            self._on_notify("Focus Timer Vesper", msg)
+
+    def _refresh_pomo_ui(self):
+        txt = self._format_pomo()
+        self._pomo_time_lbl.setText(txt)
+        self._pomo_phase_lbl.setText("ISTIRAHAT" if self._pomo_is_break else "SESI FOKUS")
+        self._pomo_start_btn.setText("Jeda" if self._pomo_running else ("Mulai Rehat" if self._pomo_is_break else "Mulai Fokus"))
+        show_badge = self._pomo_running and bool(self._settings.get("island_show_pomodoro", True))
+        self._pomo_pill_lbl.setText(txt)
+        self._pomo_pill_lbl.setVisible(show_badge)
+        if self._state == "collapsed":
+            self._animate_to_current()
+
+    def _transport_btn(self, kind: str, icon_sz: int, cb, tip: str, primary: bool = False) -> QPushButton:
+        btn = QPushButton()
+        btn.setFixedSize(34 if primary else 28, 34 if primary else 28)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip(tip)
+        btn.setProperty("iconKind", kind)
+        btn.setProperty("iconSz", icon_sz)
+        btn.setProperty("isPrimary", primary)
+        btn.clicked.connect(cb)
+        return btn
+
+    def apply_preferences(self):
+        show_lyrics = bool(self._settings.get("island_show_lyrics", True))
+        show_clip = bool(self._settings.get("island_show_clipboard", True))
+        show_seek = bool(self._settings.get("island_show_seek", True))
+        show_pomo = bool(self._settings.get("island_show_pomodoro", True))
+        self._lyrics_col_host.setVisible(show_lyrics)
+        self._lyrics_divider.setVisible(show_lyrics)
+        self._clip_toggle_btn.setVisible(show_clip)
+        self._pomo_toggle_btn.setVisible(show_pomo)
+        self._seek_host.setVisible(show_seek)
+        self._refresh_transport_icons()
+        if not show_pomo and self._pomo_running:
+            self._pomo_timer.stop()
+            self._pomo_running = False
+            self._pomo_pill_lbl.hide()
+        if self._tab == "clipboard" and not show_clip:
+            self._set_tab("media")
+        if self._tab == "pomodoro" and not show_pomo:
+            self._set_tab("media")
+        if self._state == "expanded":
+            self._animate_to_current()
+
+    def apply_theme(self):
+        self._pill.set_surface(
+            str(self._settings.get("island_surface_style") or "solid"),
+            str(self._settings.get("island_bg_color") or ""),
+        )
+        light_bg = self._pill.is_light_surface()
+        self._lyrics_divider.set_light_surface(light_bg)
+
+        acc = theme.t("accent")
+        acc_on = theme.t("accent_on")
+        tp = "#101418" if light_bg else theme.t("text_primary")
+        ts = "#424D59" if light_bg else theme.t("text_secondary")
+        tm = "#5C6875" if light_bg else theme.t("text_muted")
+        title_fg = "#0B0E12" if light_bg else "#FFFFFF"
+        bar_bg = "rgba(15,20,28,28)" if light_bg else "rgba(255,255,255,34)"
+        bar_fill = "#182028" if light_bg else "#F4F6F8"
+
+        self._handle_line.setStyleSheet(f"background: {theme.accent_rgba(200)}; border-radius: 2px;")
+        self._dot.setStyleSheet(f"background: {acc}; border-radius: 3px;")
+        self._track_lbl.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 12px; font-weight: 600;")
+        self._pomo_pill_lbl.setStyleSheet(
+            f"color: {acc}; background: {theme.accent_rgba(28)}; border: 1px solid {theme.accent_rgba(110)}; "
+            f"border-radius: 7px; padding: 1px 6px; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;"
+        )
+        self._clock_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 11.5px; font-weight: 600;")
+
+        self._switch_btn.setStyleSheet(
+            f"QPushButton {{ color: {acc}; background: {theme.accent_rgba(24)}; border: 1px solid {theme.accent_rgba(110)}; "
+            f"border-radius: 10px; padding: 2px 9px; font-family: '{theme.FONT_UI}'; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background: {theme.accent_rgba(48)}; }}"
+        )
+        self._net_icon.setPixmap(theme.draw_vector_icon("download", 13, tp))
+        self._net_lbl.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 600;")
+        self._stat_track.setStyleSheet(f"background: {bar_bg}; border-radius: 2px;")
+        self._stat_fill.setStyleSheet(f"background: {bar_fill}; border: none; border-radius: 2px;")
+        self._stat_pct.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;")
+
+        self._refresh_top_action_icons()
+        self._toast_lbl.setStyleSheet(
+            f"color: {acc_on}; background: {acc}; border-radius: 8px; padding: 3px 10px; "
+            f"font-family: '{theme.FONT_UI}'; font-size: 10.5px; font-weight: 700;"
+        )
+
+        self._exp_song.setStyleSheet(f"color: {title_fg}; font-family: '{theme.FONT_UI}'; font-size: 14.5px; font-weight: 700;")
+        self._exp_artist.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_UI}'; font-size: 11.5px;")
+        self._pos_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 10px;")
+        self._dur_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 10px;")
+
+        self._seek_slider.setStyleSheet(
+            f"QSlider::groove:horizontal {{ height: 4px; background: {bar_bg}; border-radius: 2px; }} "
+            f"QSlider::sub-page:horizontal {{ background: {bar_fill}; border-radius: 2px; }} "
+            f"QSlider::handle:horizontal {{ width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; background: {title_fg}; }} "
+            "QSlider::handle:horizontal:disabled { width: 0px; height: 0px; margin: 0px; background: transparent; }"
+        )
+
+        self._lyrics_view.set_light_surface(light_bg)
+        self._lyrics_view.update()
+        self._lyrics_plain.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11.5px; line-height: 1.4;")
+
+        self._clip_capture_btn.setStyleSheet(
+            f"QPushButton {{ background: {acc}; color: {acc_on}; border: none; border-radius: 9px; padding: 6px 10px; "
+            f"font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background: {theme.t('accent_soft')}; }}"
+        )
+        self._clip_clear_btn.setStyleSheet(
+            f"QPushButton {{ background: {'rgba(0,0,0,16)' if light_bg else 'rgba(255,255,255,14)'}; color: {ts}; border: 1px solid {'rgba(0,0,0,28)' if light_bg else 'rgba(255,255,255,22)'}; "
+            f"border-radius: 9px; padding: 6px 10px; font-family: '{theme.FONT_UI}'; font-size: 11px; }}"
+            f"QPushButton:hover {{ background: {'rgba(0,0,0,28)' if light_bg else 'rgba(255,255,255,28)'}; color: {tp}; }}"
+        )
+
+        self._pomo_phase_lbl.setStyleSheet(f"color: {acc}; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 700; letter-spacing: 0.8px;")
+        self._pomo_time_lbl.setStyleSheet(f"color: {title_fg}; font-family: '{theme.FONT_MONO}'; font-size: 30px; font-weight: 700;")
+        for pb in self._pomo_preset_btns:
+            pb.setStyleSheet(
+                f"QPushButton {{ background: rgba(255,255,255,12); color: {tp}; border: 1px solid rgba(255,255,255,24); "
+                f"border-radius: 8px; padding: 5px 6px; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 600; }} "
+                f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(32)}; }}"
+            )
+        self._pomo_start_btn.setStyleSheet(
+            f"QPushButton {{ background: {acc}; color: {acc_on}; border: none; border-radius: 9px; padding: 7px 14px; "
+            f"font-family: '{theme.FONT_UI}'; font-size: 11.5px; font-weight: 700; }} "
+            f"QPushButton:hover {{ background: {theme.t('accent_soft')}; }}"
+        )
+        self._pomo_reset_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255,255,255,14); color: {ts}; border: 1px solid rgba(255,255,255,24); "
+            f"border-radius: 9px; padding: 7px 14px; font-family: '{theme.FONT_UI}'; font-size: 11.5px; }} "
+            f"QPushButton:hover {{ background: rgba(255,255,255,28); color: {tp}; }}"
+        )
+
+        self._refresh_transport_icons()
+        self._apply_pill_style(self._state, self._media_visible)
+        self._rebuild_clipboard_view()
+        self._mini_disc.update()
+        self._big_disc.update()
+        self._spectrum.update()
+
+    def _refresh_top_action_icons(self):
+        acc = theme.t("accent")
+        acc_on = theme.t("accent_on")
+        light_bg = self._pill.is_light_surface()
+        tp = "#101418" if light_bg else theme.t("text_primary")
+        ts = "#424D59" if light_bg else theme.t("text_secondary")
+        btn_bg = "rgba(0,0,0,18)" if light_bg else "rgba(255,255,255,16)"
+        btn_hov = "rgba(0,0,0,34)" if light_bg else "rgba(255,255,255,32)"
+
+        pomo_active = (self._tab == "pomodoro")
+        self._pomo_toggle_btn.setIcon(QIcon(theme.draw_vector_icon("timer", 13, acc_on if pomo_active else (acc if self._pomo_running else tp))))
+        self._pomo_toggle_btn.setStyleSheet(
+            f"QPushButton {{ background: {acc if pomo_active else (theme.accent_rgba(26) if self._pomo_running else btn_bg)}; border: none; border-radius: 13px; }} "
+            f"QPushButton:hover {{ background: {acc if pomo_active else btn_hov}; }}"
+        )
+        clip_active = (self._tab == "clipboard")
+        self._clip_toggle_btn.setIcon(QIcon(theme.draw_vector_icon("clipboard", 13, acc_on if clip_active else tp)))
+        self._clip_toggle_btn.setStyleSheet(
+            f"QPushButton {{ background: {acc if clip_active else btn_bg}; border: none; border-radius: 13px; }} "
+            f"QPushButton:hover {{ background: {acc if clip_active else btn_hov}; }}"
+        )
+        self._audio_hub_btn.setIcon(QIcon(theme.draw_vector_icon("headset", 13, tp)))
+        self._audio_hub_btn.setStyleSheet(
+            f"QPushButton {{ background: {btn_bg}; border: none; border-radius: 13px; }} "
+            f"QPushButton:hover {{ background: {btn_hov}; }}"
+        )
+        self._hide_btn.setIcon(QIcon(theme.draw_vector_icon("close", 11, ts)))
+        self._hide_btn.setStyleSheet(
+            f"QPushButton {{ background: {btn_bg}; border: none; border-radius: 13px; }} "
+            f"QPushButton:hover {{ background: {btn_hov}; }}"
+        )
+
+    def _refresh_transport_icons(self):
+        acc = theme.t("accent")
+        light_bg = self._pill.is_light_surface()
+        tp = "#101418" if light_bg else theme.t("text_primary")
+        ts = "#424D59" if light_bg else theme.t("text_secondary")
+        play_col = "#0B0E12" if light_bg else "#FFFFFF"
+        hov_bg = "rgba(0,0,0,20)" if light_bg else "rgba(255,255,255,22)"
+        muted = self._volume.get_mute()
+        lyrics_on = bool(self._settings.get("island_show_lyrics", True))
+        self._mute_btn.setIcon(QIcon(theme.draw_vector_icon("mute" if muted else "volume", 14, theme.t("danger") if muted else ts)))
+        self._prev_btn.setIcon(QIcon(theme.draw_vector_icon("prev", 16, tp)))
+        self._play_btn.setIcon(QIcon(theme.draw_vector_icon("pause" if self._is_playing else "play", 20, play_col)))
+        self._next_btn.setIcon(QIcon(theme.draw_vector_icon("next", 16, tp)))
+        self._lyrics_toggle_btn.setIcon(QIcon(theme.draw_vector_icon("lyrics", 14, acc if lyrics_on else ts)))
+        self._jump_btn.setIcon(QIcon(theme.draw_vector_icon("external", 13, ts)))
+
+        for b in (self._mute_btn, self._prev_btn, self._play_btn, self._next_btn, self._jump_btn):
+            rad = 17 if b is self._play_btn else 14
+            b.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; border-radius: {rad}px; }} "
+                f"QPushButton:hover {{ background: {hov_bg}; }}"
+            )
+        self._lyrics_toggle_btn.setStyleSheet(
+            f"QPushButton {{ background: {theme.accent_rgba(30) if lyrics_on else 'transparent'}; "
+            f"border: 1px solid {theme.accent_rgba(110) if lyrics_on else 'transparent'}; border-radius: 14px; }} "
+            f"QPushButton:hover {{ background: {theme.accent_rgba(46) if lyrics_on else hov_bg}; }}"
+        )
+
+    def _toggle_lyrics_panel(self):
+        self._settings["island_show_lyrics"] = not bool(self._settings.get("island_show_lyrics", True))
+        save_settings(self._settings)
+        self.apply_preferences()
+        self._sync_animation_timers()
+
+    def _set_tab(self, tab_key: str):
+        self._tab = tab_key
+        idx = 1 if tab_key == "clipboard" else (2 if tab_key == "pomodoro" else 0)
+        self._body_stack.setCurrentIndex(idx)
+        self._refresh_top_action_icons()
+        if tab_key == "clipboard":
+            self._rebuild_clipboard_view()
+        if self._state == "expanded":
+            self._animate_to_current()
+
+    def _toggle_clipboard_mode(self):
+        self._set_tab("media" if self._tab == "clipboard" else "clipboard")
+
+    def _toggle_pomo_mode(self):
+        self._set_tab("media" if self._tab == "pomodoro" else "pomodoro")
+
+    def show_toast(self, message: str):
+        if not message:
+            return
+        self._toast_text = message
+        self._toast_lbl.setText(message)
+        self._toast_lbl.show()
+        self._toast_timer.start(1800)
+
+    def _clear_toast(self):
+        self._toast_text = ""
+        self._toast_lbl.hide()
+
+    def _capture_clipboard(self):
+        msg = self._clipboard.capture_from_system_clipboard()
+        self.show_toast(msg or "Clipboard kosong atau tidak didukung")
+
+    def _rebuild_clipboard_view(self):
+        while self._clip_col.count():
+            item = self._clip_col.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        items = self._clipboard.items()
+        if not items:
+            empty = QLabel("Tarik & lepas file/gambar ke Dynamic Island, atau klik '+ Simpan Clipboard Sekarang'.")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet(f"color: {theme.t('text_muted')}; font-family: '{theme.FONT_UI}'; font-size: 11px; padding: 24px 10px;")
+            self._clip_col.addWidget(empty)
+            self._clip_col.addStretch(1)
+            return
+
+        for it in items:
+            self._clip_col.addWidget(self._make_clip_row(it))
+        self._clip_col.addStretch(1)
+
+    def _make_clip_row(self, it: dict) -> QFrame:
+        acc = theme.t("accent")
+        pinned = bool(it.get("pinned"))
+        row_card = QFrame()
+        row_card.setStyleSheet(
+            f"QFrame {{ background: rgba(255,255,255,10); border: 1px solid {theme.accent_rgba(115) if pinned else 'rgba(255,255,255,18)'}; border-radius: 10px; }}"
+        )
+        r = QHBoxLayout(row_card)
+        r.setContentsMargins(9, 5, 8, 5)
+        r.setSpacing(8)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(22, 22)
+        icon_lbl.setStyleSheet("border: none; background: transparent;")
+        kind = it.get("kind", "text")
+        content = it.get("content", "")
+        if kind == "image" or (kind == "file" and os.path.splitext(content)[1].lower() in IMAGE_EXTS):
+            pix = QPixmap(content)
+            icon_lbl.setPixmap(pix.scaled(22, 22, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation) if not pix.isNull() else theme.draw_vector_icon("image", 14, acc))
+        elif kind == "file":
+            icon_lbl.setPixmap(self._icon_provider.icon(QFileInfo(content)).pixmap(18, 18))
+        else:
+            icon_lbl.setPixmap(theme.draw_vector_icon("clipboard", 14, acc))
+
+        btn = DraggableClipButton(
+            it,
+            lambda item: self.show_toast(self._clipboard.copy_item_to_clipboard(item)),
+            self._set_dragging_out,
+        )
+        btn.setStyleSheet(
+            f"QPushButton {{ text-align: left; border: none; background: transparent; color: {theme.t('text_primary')}; "
+            f"font-family: '{theme.FONT_UI}'; font-size: 11px; }}"
+            f"QPushButton:hover {{ color: {acc}; }}"
+        )
+
+        pin_btn = QPushButton()
+        pin_btn.setFixedSize(22, 22)
+        pin_btn.setCursor(Qt.PointingHandCursor)
+        pin_btn.setIcon(QIcon(theme.draw_vector_icon("pin", 11, acc if pinned else theme.t("text_muted"))))
+        pin_btn.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 5px; } QPushButton:hover { background: rgba(255,255,255,20); }")
+        pin_btn.clicked.connect(lambda checked=False, cid=it["id"]: self._clipboard.toggle_pin(cid))
+
+        del_btn = QPushButton()
+        del_btn.setFixedSize(22, 22)
+        del_btn.setCursor(Qt.PointingHandCursor)
+        del_btn.setIcon(QIcon(theme.draw_vector_icon("trash", 11, theme.t("text_muted"))))
+        del_btn.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 5px; } QPushButton:hover { background: rgba(244,63,94,45); }")
+        del_btn.clicked.connect(lambda checked=False, cid=it["id"]: self._clipboard.remove_item(cid))
+
+        r.addWidget(icon_lbl)
+        r.addWidget(btn, 1)
+        r.addWidget(pin_btn)
+        r.addWidget(del_btn)
+        return row_card
+
+    def nudge_topmost(self):
+        if self.isVisible():
+            raise_window_topmost(int(self.winId()))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        hide_from_alt_tab(int(self.winId()))
+        self._position_top_center()
+        self.nudge_topmost()
+        if self._settings.get("ui_animations", True):
+            self._animate_entrance()
+
+    def _animate_entrance(self):
+        prev = getattr(self, "_entrance_anim", None)
+        if prev is not None:
+            prev.stop()
+        end_pos = self.pos()
+        start_pos = QPoint(end_pos.x(), end_pos.y() - 12)
+        self.move(start_pos)
+        p_anim = QPropertyAnimation(self, b"pos", self)
+        p_anim.setDuration(220)
+        p_anim.setEasingCurve(QEasingCurve.OutCubic)
+        p_anim.setStartValue(start_pos)
+        p_anim.setEndValue(end_pos)
+        self._entrance_anim = p_anim
+        p_anim.start()
+
+    def _set_dragging_out(self, active: bool):
+        self._dragging_out = active
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.ActivationChange and not self.isActiveWindow() and self._state == "expanded" and not self._dragging_out:
+            self._apply_state("collapsed", animate=True, persist=False)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            self._drop_hover = True
+            self._apply_pill_style(self._state, self._media_visible)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._drop_hover = False
+        self._apply_pill_style(self._state, self._media_visible)
+
+    def dropEvent(self, event):
+        self._drop_hover = False
+        self._apply_pill_style(self._state, self._media_visible)
+        mime = event.mimeData()
+        added = 0
+        if mime.hasUrls():
+            for url in mime.urls()[:6]:
+                if url.isLocalFile() and self._clipboard.add_file(url.toLocalFile()):
+                    added += 1
+        elif mime.hasText():
+            if self._clipboard.add_text(mime.text()):
+                added = 1
+        if added:
+            self._set_tab("clipboard")
+            self._apply_state("expanded", animate=True, persist=False)
+            self.show_toast(f"{added} item masuk ke Clipboard Shelf")
+        event.acceptProposedAction()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self._state == "collapsed" and not self._hovered:
+            self._hovered = True
+            self._animate_to_current()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hovered:
+            self._hovered = False
+            if self._state == "collapsed":
+                self._animate_to_current()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._pill.geometry().contains(event.position().toPoint()):
+            self._press_y = event.globalPosition().y()
+            self._drag_triggered = False
+
+    def mouseMoveEvent(self, event):
+        if self._press_y is None or self._drag_triggered:
+            return
+        dy = event.globalPosition().y() - self._press_y
+        if self._state == "handle" and dy >= 14:
+            self._drag_triggered = True
+            self._apply_state("collapsed", animate=True, persist=True)
+        elif self._state == "collapsed" and dy <= -16:
+            self._drag_triggered = True
+            self._apply_state("handle", animate=True, persist=True)
+        elif self._state == "collapsed" and dy >= 22:
+            self._drag_triggered = True
+            self._apply_state("expanded", animate=True, persist=False)
+        elif self._state == "expanded" and dy <= -24:
+            self._drag_triggered = True
+            self._apply_state("collapsed", animate=True, persist=False)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._press_y is not None and not self._drag_triggered:
+            if self._pill.geometry().contains(event.position().toPoint()):
+                if self._state == "handle":
+                    self._apply_state("collapsed", animate=True, persist=True)
+                elif self._state == "collapsed":
+                    self._apply_state("expanded", animate=True, persist=False)
+        self._press_y = None
+        self._drag_triggered = False
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        act_toggle = menu.addAction("Tarik Turun Dynamic Island" if self._state == "handle" else "Sembunyikan ke Garis Tipis")
+        act_clip = menu.addAction("Buka Clipboard Shelf")
+        act_music = menu.addAction("Lompat ke Pemutar Musik")
+        act_audio = menu.addAction("Audio Hub & Mixer")
+        act_cfg = menu.addAction("Pengaturan & Tema Vesper")
+        menu.addSeparator()
+        act_quit = menu.addAction("Keluar Vesper")
+        chosen = menu.exec(event.globalPos())
+        if chosen == act_toggle:
+            self._apply_state("collapsed" if self._state == "handle" else "handle", animate=True, persist=True)
+        elif chosen == act_clip:
+            self._set_tab("clipboard")
+            self._apply_state("expanded", animate=True, persist=False)
+        elif chosen == act_music:
+            self._on_jump_music()
+        elif chosen == act_audio:
+            self._on_open_audio_hub()
+        elif chosen == act_cfg:
+            self._on_open_settings()
+        elif chosen == act_quit:
+            self._on_quit()
+
+    def _position_top_center(self):
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        avail = screen.availableGeometry()
+        self.move(avail.x() + (avail.width() - self.width()) // 2, avail.y())
+
+    def _pill_rect(self, state: str, media_active: bool) -> QRect:
+        if state == "handle":
+            w, h, y = HANDLE_W, HANDLE_H, 0
+        elif state == "expanded":
+            show_lyrics = bool(self._settings.get("island_show_lyrics", True))
+            if self._tab == "clipboard":
+                w, h = 440, EXPANDED_CLIP_H
+            elif self._tab == "pomodoro":
+                w, h = 396, 196
+            elif media_active:
+                w = EXPANDED_DUAL_W if show_lyrics else EXPANDED_SINGLE_W
+                h = EXPANDED_MEDIA_H
+            else:
+                w = EXPANDED_DUAL_W if show_lyrics else EXPANDED_SINGLE_W
+                h = EXPANDED_IDLE_H
+            y = 6
+        else:
+            bump = 10 if self._hovered else 0
+            pomo_extra = 58 if (self._pomo_running and self._settings.get("island_show_pomodoro", True)) else 0
+            w = (MEDIA_COLLAPSED_W if media_active else IDLE_COLLAPSED_W) + bump + pomo_extra
+            h = (MEDIA_COLLAPSED_H if media_active else IDLE_COLLAPSED_H) + (2 if self._hovered else 0)
+            y = 6
+        return QRect((self.width() - w) // 2, y, w, h)
+
+    def _apply_pill_style(self, state: str, media_active: bool):
+        if state == "handle" and not self._drop_hover:
+            self._pill.configure(19.0, transparent=True, drop_glow=False)
+            return
+        rad = 26.0 if state == "expanded" else 19.0
+        self._pill.configure(rad, transparent=False, drop_glow=self._drop_hover)
+
+    def _animate_to_current(self):
+        target = self._pill_rect(self._state, self._media_visible)
+        self._anim.stop()
+        if not self._settings.get("ui_animations", True):
+            self._pill.setGeometry(target)
+            return
+        self._anim.setStartValue(self._pill.geometry())
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def _apply_state(self, new_state: str, animate: bool = True, persist: bool = False):
+        self._state = new_state
+        if persist:
+            self._settings["island_hidden_handle"] = (new_state == "handle")
+            save_settings(self._settings)
+        self._apply_pill_style(new_state, self._media_visible)
+        idx = 0 if new_state == "handle" else (2 if new_state == "expanded" else 1)
+        self._stack.setCurrentIndex(idx)
+        target = self._pill_rect(new_state, self._media_visible)
+        if animate and self._settings.get("ui_animations", True):
+            self._anim.stop()
+            self._anim.setStartValue(self._pill.geometry())
+            self._anim.setEndValue(target)
+            self._anim.start()
+        else:
+            self._pill.setGeometry(target)
+
+        if new_state == "expanded":
+            self._quick_sync_media()
+            self.activateWindow()
+        self._sync_animation_timers()
+
+    def _apply_media_visibility(self, visible: bool, animate: bool = True):
+        self._media_visible = visible
+        self._mini_disc.setVisible(visible)
+        self._track_lbl.setVisible(visible)
+        self._spectrum.setVisible(visible)
+        self._dot.setVisible(not visible)
+        if self._state != "handle":
+            self._apply_pill_style(self._state, visible)
+            if animate:
+                self._animate_to_current()
+            else:
+                self._pill.setGeometry(self._pill_rect(self._state, visible))
+
+    def _on_lyric_clicked(self, ts: float):
+        if not self._settings.get("lyrics_click_seek", True):
+            return
+        if not self._current_media or ts is None:
+            return
+        if not self._current_media.can_seek or self._current_media.duration_sec <= 0:
+            self.show_toast(f"{self._current_media.app_name} belum mendukung lompat waktu dari lirik")
+            return
+        ok = self._smtc.seek_to(ts)
+        if ok:
+            rem = max(0.0, self._current_media.duration_sec - ts)
+            self._pos_lbl.setText(f"-{format_duration(rem)}")
+            val = int(round((ts / self._current_media.duration_sec) * 1000.0))
+            self._seek_slider.setValue(max(0, min(1000, val)))
+            self._lyrics_view.jump_preview_position(ts)
+            QTimer.singleShot(280, self._quick_sync_media)
+
+    def _on_seek_click_jump(self, val: int):
+        if not self._current_media or not self._current_media.can_seek or self._current_media.duration_sec <= 0:
+            return
+        sec = (val / 1000.0) * self._current_media.duration_sec
+        rem = max(0.0, self._current_media.duration_sec - sec)
+        self._pos_lbl.setText(f"-{format_duration(rem)}")
+        self._smtc.seek_to(sec)
+        self._lyrics_view.jump_preview_position(sec)
+        QTimer.singleShot(260, self._quick_sync_media)
+
+    def _on_seek_press(self):
+        self._seeking = True
+
+    def _on_seek_move(self, val: int):
+        if self._current_media and self._current_media.duration_sec > 0:
+            sec = (val / 1000.0) * self._current_media.duration_sec
+            rem = max(0.0, self._current_media.duration_sec - sec)
+            self._pos_lbl.setText(f"-{format_duration(rem)}")
+
+    def _on_seek_release(self):
+        self._seeking = False
+        if not self._current_media or not self._current_media.can_seek or self._current_media.duration_sec <= 0:
+            return
+        sec = (self._seek_slider.value() / 1000.0) * self._current_media.duration_sec
+        self._smtc.seek_to(sec)
+        self._lyrics_view.jump_preview_position(sec)
+        QTimer.singleShot(260, self._quick_sync_media)
+
+    def _do_toggle_play(self):
+        self._smtc.toggle_play_pause()
+        self._is_playing = not self._is_playing
+        self._refresh_transport_icons()
+        QTimer.singleShot(260, self._quick_sync_media)
+
+    def _do_next(self):
+        self._smtc.next_track()
+        QTimer.singleShot(300, self._quick_sync_media)
+
+    def _do_prev(self):
+        self._smtc.prev_track()
+        QTimer.singleShot(300, self._quick_sync_media)
+
+    def _open_media_source_menu(self):
+        if len(self._sessions_list) <= 1:
+            return
+        self._dragging_out = True
+        try:
+            menu = QMenu(self)
+            cur_id = self._current_media.app_id if self._current_media else ""
+            actions = {}
+            for s in self._sessions_list:
+                prefix = "[Aktif] " if s.app_id == cur_id else ""
+                state_tag = " (Play)" if s.is_playing else " (Pause)"
+                act = menu.addAction(f"{prefix}{s.app_name} - {s.title[:26]}{state_tag}")
+                actions[act] = s.app_id
+            chosen = menu.exec(self._switch_btn.mapToGlobal(QPoint(0, self._switch_btn.height() + 4)))
+            if chosen in actions:
+                self._smtc.select_session(actions[chosen])
+                self._quick_sync_media()
+        finally:
+            self._dragging_out = False
+
+    def _quick_sync_media(self):
+        peak = self._volume.get_audio_peak()
+        sessions, current = self._smtc.refresh(peak)
+        self._apply_media_info(sessions, current, peak)
+
+    def _toggle_mute(self):
+        self._volume.set_mute(not self._volume.get_mute())
+        self._refresh_transport_icons()
+
+    def _apply_media_info(self, sessions, current, peak: float):
+        self._current_media = current
+        self._sessions_list = list(sessions or [])
+        now_ts = time.monotonic()
+        audio_emitting = (peak >= AUDIO_PEAK_THRESHOLD and not self._volume.get_mute())
+        if audio_emitting or (current is not None and current.is_playing):
+            self._last_audio_ts = now_ts
+
+        within_hold = (now_ts - self._last_audio_ts) <= AUDIO_HOLD_SECONDS and self._last_audio_ts > 0.0
+        show_media = bool(current is not None and (current.is_playing or within_hold)) or audio_emitting
+        self._switch_btn.setVisible(len(sessions) > 1)
+
+        if current is not None and show_media:
+            self._is_playing = bool(current.is_playing or audio_emitting)
+            short_title = current.title if len(current.title) <= 23 else current.title[:22] + "..."
+            self._track_lbl.setText(short_title)
+            self._exp_song.setText(current.title[:24] + ("..." if len(current.title) > 24 else ""))
+            self._exp_artist.setText((current.artist or current.app_name)[:28])
+            self._switch_btn.setText(f"{current.app_name} ({len(sessions)})")
+            art_key = f"{current.app_id}|{current.title}|{len(current.thumbnail_bytes)}"
+            self._mini_disc.set_cover_bytes(current.thumbnail_bytes, art_key)
+            self._big_disc.set_cover_bytes(current.thumbnail_bytes, art_key)
+
+            if current.duration_sec > 0:
+                rem = max(0.0, current.duration_sec - current.position_sec)
+                self._pos_lbl.setText(f"-{format_duration(rem)}")
+                self._dur_lbl.setText(format_duration(current.duration_sec))
+            else:
+                self._pos_lbl.setText(format_duration(current.position_sec))
+                self._dur_lbl.setText("--:--")
+
+            seekable = bool(current.can_seek and current.duration_sec > 0)
+            self._seek_slider.setEnabled(seekable)
+            self._seek_slider.setCursor(Qt.PointingHandCursor if seekable else Qt.ArrowCursor)
+            self._seek_slider.setToolTip(
+                "Klik atau geser untuk memindahkan menit lagu"
+                if seekable
+                else f"{current.app_name} standar tidak membuka kontrol geser waktu ke Windows (seek aktif otomatis di Spotify, YouTube Music & Browser)"
+            )
+            if not self._seeking:
+                val = int(round((current.position_sec / current.duration_sec) * 1000.0)) if current.duration_sec > 0 else 0
+                self._seek_slider.setValue(max(0, min(1000, val)))
+
+            if current.synced_lyrics:
+                self._lyrics_view.set_lyrics_state(
+                    f"{current.app_id}|{current.title}",
+                    current.synced_lyrics,
+                    current.position_sec,
+                    current.duration_sec,
+                    self._is_playing,
+                )
+                self._lyrics_view.show()
+                self._lyrics_scroll.hide()
+            elif current.plain_lyrics:
+                self._lyrics_plain.setText(current.plain_lyrics)
+                self._lyrics_view.hide()
+                self._lyrics_scroll.show()
+            else:
+                self._lyrics_view.set_placeholder("Lirik tidak ditemukan", "Putar lagu dengan judul & artis jelas")
+                self._lyrics_view.show()
+                self._lyrics_scroll.hide()
+        elif audio_emitting:
+            self._is_playing = True
+            app_name = get_active_audio_app_name() or "Audio Aktif"
+            self._track_lbl.setText(app_name)
+            self._exp_song.setText(app_name)
+            self._exp_artist.setText("Sedang memutar audio")
+            self._lyrics_view.set_placeholder("Audio aktif terdeteksi", "")
+            self._mini_disc.set_cover_bytes(b"", "")
+            self._big_disc.set_cover_bytes(b"", "")
+        else:
+            self._is_playing = False
+            self._exp_song.setText("Tidak ada lagu")
+            self._exp_artist.setText("Putar musik untuk cover & lirik")
+            self._pos_lbl.setText("-00:00")
+            self._dur_lbl.setText("00:00")
+            self._seek_slider.setValue(0)
+            self._seek_slider.setEnabled(False)
+            self._lyrics_view.set_placeholder("Siap menampilkan lirik", "Drop file ke sini untuk Clipboard")
+            self._mini_disc.set_cover_bytes(b"", "")
+            self._big_disc.set_cover_bytes(b"", "")
+
+        self._refresh_transport_icons()
+        self._last_peak = peak
+        if show_media != self._media_visible:
+            self._apply_media_visibility(show_media, animate=True)
+        self._sync_animation_timers()
+
+    def _sync_animation_timers(self):
+        playing_now = self._is_playing and self._media_visible
+        collapsed_anim = playing_now and self._state == "collapsed"
+        expanded_anim = playing_now and self._state == "expanded" and self._tab == "media"
+        self._mini_disc.set_playing(collapsed_anim)
+        self._spectrum.set_active(collapsed_anim, min(1.0, 0.38 + self._last_peak * 3.0))
+        self._big_disc.set_playing(expanded_anim)
+        self._lyrics_view.set_expanded_active(self._state == "expanded" and self._tab == "media")
+
+    def update_snapshot(self, snap, media_sessions, active_media):
+        now = datetime.now()
+        self._clock_lbl.setText(now.strftime("%H:%M"))
+        self._net_lbl.setText(_format_speed(getattr(snap, "net_down_bps", 0.0)))
+
+        pct = float(snap.battery_percent) if snap.has_battery else float(snap.cpu_percent)
+        self._stat_pct.setText(f"{pct:.0f}%")
+        self._stat_fill.setFixedWidth(max(4, int(round(72.0 * max(0.0, min(100.0, pct)) / 100.0))))
+
+        peak = self._volume.get_audio_peak()
+        self._apply_media_info(media_sessions, active_media, peak)
+
+        dot_color = theme.t("danger") if snap.cpu_percent >= 80 else (theme.t("warn") if snap.cpu_percent >= 55 else theme.t("accent"))
+        self._dot.setStyleSheet(f"background: {dot_color}; border-radius: 3px;")

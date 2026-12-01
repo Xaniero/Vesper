@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Vesper Logo">
+  <defs>
+    <linearGradient id="vBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#141C2E"/>
+      <stop offset="55%" stop-color="#0B101C"/>
+      <stop offset="100%" stop-color="#05070E"/>
+    </linearGradient>
+    <radialGradient id="vGlow" cx="62%" cy="28%" r="58%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#6366F1" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52"/>
+      <stop offset="45%" stop-color="#818CF8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="vSheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="vLeft" x1="0.2" y1="0.2" x2="0.6" y2="0.85">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="vRight" x1="0.8" y1="0.2" x2="0.45" y2="0.85">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="48%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <radialGradient id="starGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="14" y="14" width="228" height="228" rx="60" fill="url(#vBg)"/>
+  <rect x="14" y="14" width="228" height="228" rx="60" fill="url(#vGlow)"/>
+  <path d="M74 16 H182 A58 58 0 0 1 240 74 V96 C192 78 136 74 16 102 V74 A58 58 0 0 1 74 16 Z" fill="url(#vSheen)"/>
+  <rect x="17" y="17" width="222" height="222" rx="57" fill="none" stroke="url(#vRim)" stroke-width="4.5"/>
+
+  <path d="M58 76 L95 76 L128 168 L128 199 L114 199 Z" fill="url(#vLeft)"/>
+  <path d="M161 76 L198 76 L142 199 L128 199 L116 174 Z" fill="url(#vRight)"/>
+
+  <circle cx="128" cy="84" r="24" fill="url(#starGlow)"/>
+  <path d="M128 56 C129.5 74 134 78.5 152 80 C134 81.5 129.5 86 128 104 C126.5 86 122 81.5 104 80 C122 78.5 126.5 74 128 56 Z" fill="#FFFFFF"/>
+</svg>
