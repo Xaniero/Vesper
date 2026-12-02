@@ -11,7 +11,7 @@ _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QTimer
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QPixmapCache
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
@@ -77,6 +77,10 @@ class _HotkeyEventFilter(QAbstractNativeEventFilter):
         return False, 0
 
 
+class _MediaPushBridge(QObject):
+    changed = Signal()
+
+
 class VesperShell:
     def __init__(self, app: QApplication):
         self._app = app
@@ -95,6 +99,9 @@ class VesperShell:
         self._monitor = SystemMonitor()
         self._volume = MasterVolumeController()
         self._smtc = SmtcController(self._settings)
+        self._media_bridge = _MediaPushBridge()
+        self._media_bridge.changed.connect(self._on_media_push, Qt.QueuedConnection)
+        self._last_snap = None
         self._clipboard = ClipboardShelf(self._settings)
         self._weather = WeatherService(self._settings)
         self._ext_cal = ExternalCalendarService(self._settings)
@@ -187,6 +194,7 @@ class VesperShell:
         self._fast_snip_timer.setInterval(120)
         self._fast_snip_timer.timeout.connect(self._check_snip_overlay)
         self._fast_snip_timer.start()
+        self._smtc.set_change_callback(self._media_bridge.changed.emit)
 
         self._last_todo_notify_sig = None
         self._restart_after_exit = False
@@ -248,6 +256,7 @@ class VesperShell:
 
     def _prime_initial_state(self):
         snap = self._monitor.capture()
+        self._last_snap = snap
         peak = self._volume.get_audio_peak()
         sessions, active_media = self._smtc.refresh(peak)
         wsnap = self._weather.get_snapshot()
@@ -369,9 +378,18 @@ class VesperShell:
             self._snip_suppressed = False
             self._restore_overlays()
 
+    def _on_media_push(self):
+        peak = self._volume.get_audio_peak()
+        sessions, active_media = self._smtc.refresh(peak)
+        if self._island.isVisible() and not self._overlays_suppressed():
+            self._island.update_media_push(sessions, active_media, peak)
+        if self._widgets.isVisible() and self._last_snap is not None:
+            self._widgets.update_snapshot(self._last_snap, active_media)
+
     def _on_tick(self):
         self._tick_count += 1
         snap = self._monitor.capture()
+        self._last_snap = snap
         peak = self._volume.get_audio_peak()
         sessions, active_media = self._smtc.refresh(peak)
 
@@ -702,6 +720,7 @@ class VesperShell:
         self._dock.refresh_running_states()
 
     def shutdown(self):
+        self._smtc.set_change_callback(None)
         self._timer.stop()
         self._fast_snip_timer.stop()
         self._restore_win_taskbar_if_needed()

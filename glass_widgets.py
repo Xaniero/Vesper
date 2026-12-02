@@ -1941,12 +1941,13 @@ class GlassWidgetsWindow:
             self._media_title.setText(active_media.title[:22])
             self._media_sub.setText((active_media.artist or active_media.app_name)[:22])
             mw = max(80, self._media_track.width())
+            cur_pos = active_media.live_position()
             if active_media.duration_sec > 0:
-                self._media_time.setText(f"{format_duration(active_media.position_sec)} / {format_duration(active_media.duration_sec)}")
-                ratio = max(0.0, min(1.0, active_media.position_sec / active_media.duration_sec))
+                self._media_time.setText(f"{format_duration(cur_pos)} / {format_duration(active_media.duration_sec)}")
+                ratio = max(0.0, min(1.0, cur_pos / active_media.duration_sec))
                 self._media_prog.setFixedWidth(max(2, int(round(mw * ratio))))
             else:
-                self._media_time.setText(format_duration(active_media.position_sec))
+                self._media_time.setText(format_duration(cur_pos))
                 self._media_prog.setFixedWidth(2)
 
             art_key = f"{active_media.app_id}|{active_media.title}|{len(active_media.thumbnail_bytes)}"

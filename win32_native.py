@@ -1000,11 +1000,27 @@ def apply_win11_acrylic(hwnd: int):
     dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
 
 
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_PLAY_PAUSE = 0xB3
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+
+
 def send_app_media_command(hwnd: int, app_cmd: int) -> bool:
     if not hwnd:
         return False
     lparam = (app_cmd & 0xFFFF) << 16
     return bool(user32.PostMessageW(hwnd, WM_APPCOMMAND, hwnd, lparam))
+
+
+def send_global_media_key(vk_code: int) -> bool:
+    try:
+        user32.keybd_event(vk_code, 0, KEYEVENTF_EXTENDEDKEY, 0)
+        user32.keybd_event(vk_code, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+        return True
+    except Exception:
+        return False
 
 
 def find_app_window(exe_path: str, app_name: str = ""):

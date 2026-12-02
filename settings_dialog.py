@@ -1363,6 +1363,26 @@ class VesperSettingsDialog(QDialog):
             "Klik Lirik untuk Lompat Menit Lagu",
             "Klik atau gulir roda mouse pada baris lirik untuk langsung melompat ke bagian lagu tersebut (khusus pemutar SMTC).",
         )
+        off_row, self._lyrics_offset_slider = self._make_slider_row(
+            "Kalibrasi Lirik",
+            -2000,
+            2000,
+            int(self._settings.get("lyrics_offset_ms", 0) or 0),
+            lambda v: f"{v / 1000.0:+.2f}s",
+        )
+        self._lyrics_offset_slider.setSingleStep(50)
+        self._lyrics_offset_slider.setPageStep(100)
+        reset_off_btn = QPushButton("Reset")
+        reset_off_btn.setCursor(Qt.PointingHandCursor)
+        reset_off_btn.setStyleSheet(self._btn_css())
+        reset_off_btn.clicked.connect(lambda: self._lyrics_offset_slider.setValue(0))
+        off_row.addWidget(reset_off_btn)
+        col.addLayout(off_row)
+
+        off_note = QLabel("Geser ke kanan (+) jika lirik terasa terlambat, atau ke kiri (-) jika lirik muncul terlalu cepat (misal audio Bluetooth / video musik).")
+        off_note.setWordWrap(True)
+        off_note.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-size: 10.5px;")
+        col.addWidget(off_note)
         self._add_toggle(
             col,
             "island_show_seek",
@@ -1964,6 +1984,7 @@ class VesperSettingsDialog(QDialog):
             self._height_slider.setValue(int(self._settings.get("dock_height_px", 52)))
             self._todo_urgent_slider.setValue(int(self._settings.get("todo_urgent_days", 1)))
             self._todo_soon_slider.setValue(int(self._settings.get("todo_soon_days", 3)))
+            self._lyrics_offset_slider.setValue(int(self._settings.get("lyrics_offset_ms", 0) or 0))
             self._greeting_input.setText(str(self._settings.get("search_greeting_name") or ""))
             for key, cb in self._checkboxes.items():
                 if key in self._settings:
@@ -2582,6 +2603,7 @@ class VesperSettingsDialog(QDialog):
         self._settings["todo_color_urgent"] = self._todo_colors["urgent"]
         self._settings["todo_urgent_days"] = int(self._todo_urgent_slider.value())
         self._settings["todo_soon_days"] = int(self._todo_soon_slider.value())
+        self._settings["lyrics_offset_ms"] = int(self._lyrics_offset_slider.value())
         self._settings["ext_cal_name"] = self._ext_cal_name_input.text().strip()[:36] or "Kalender Lain"
         self._settings["ext_cal_source"] = self._ext_cal_src_input.text().strip()[:600]
         self._settings["ext_cal_color"] = self._ext_cal_color

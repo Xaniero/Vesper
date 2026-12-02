@@ -14,8 +14,12 @@ from win32_native import (
     APPCOMMAND_MEDIA_NEXTTRACK,
     APPCOMMAND_MEDIA_PLAY_PAUSE,
     APPCOMMAND_MEDIA_PREVIOUSTRACK,
+    VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK,
     find_app_window,
     send_app_media_command,
+    send_global_media_key,
 )
 
 try:
@@ -34,6 +38,7 @@ except Exception:
     HAS_STREAMS = False
 
 LRC_LINE_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)")
+LRC_OFFSET_RE = re.compile(r"^\[offset\s*:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
 ALLOWED_ART_HOSTS = ("itunes.apple.com", "*.mzstatic.com")
 ALLOWED_LYRIC_HOSTS = ("lrclib.net",)
 MAX_ART_BYTES = 512 * 1024
@@ -50,6 +55,16 @@ def format_duration(sec: float) -> str:
 
 
 def parse_lrc(lrc_text: str):
+    offset_sec = 0.0
+    for line in (lrc_text or "").splitlines():
+        om = LRC_OFFSET_RE.match(line.strip())
+        if om:
+            try:
+                offset_sec = max(-15.0, min(15.0, int(om.group(1)) / 1000.0))
+            except ValueError:
+                pass
+            break
+
     rows = []
     for line in (lrc_text or "").splitlines():
         matches = list(LRC_LINE_RE.finditer(line.strip()))
@@ -63,7 +78,8 @@ def parse_lrc(lrc_text: str):
             secs = int(m.group(2))
             frac_raw = m.group(3) or "0"
             frac = int(frac_raw) / (1000.0 if len(frac_raw) == 3 else (100.0 if len(frac_raw) == 2 else 10.0))
-            rows.append((mins * 60.0 + secs + frac, lyric_text))
+            ts = max(0.0, mins * 60.0 + secs + frac - offset_sec)
+            rows.append((ts, lyric_text))
     rows.sort(key=lambda r: r[0])
     return rows
 
@@ -95,9 +111,19 @@ class MediaSessionInfo:
     start_sec: float = 0.0
     position_sec: float = 0.0
     duration_sec: float = 0.0
+    captured_monotonic: float = 0.0
     can_seek: bool = False
     synced_lyrics: list = field(default_factory=list)
     plain_lyrics: str = ""
+
+    def live_position(self) -> float:
+        pos = max(0.0, float(self.position_sec or 0.0))
+        if self.is_playing and self.captured_monotonic > 0.0:
+            elapsed = max(0.0, min(15.0, time.monotonic() - self.captured_monotonic))
+            pos += elapsed
+        if self.duration_sec > 0.0:
+            pos = min(self.duration_sec, pos)
+        return pos
 
     def active_lyric_entries(self, offset: int = 0):
         if not self.synced_lyrics:
@@ -218,29 +244,63 @@ def _safe_https_get(url: str, allowed_hosts, max_bytes: int, timeout: float = 5.
         return b""
 
 
-def _fetch_lrclib_entry(title: str, artist: str):
+def _pick_best_lrclib_row(rows: list, clean_t: str, prim_a: str, target_duration: float):
+    synced_rows = [r for r in rows if isinstance(r, dict) and r.get("syncedLyrics")]
+    pool = synced_rows if synced_rows else [r for r in rows if isinstance(r, dict) and r.get("plainLyrics")]
+    if not pool:
+        return None
+    t_low = clean_t.lower()
+    a_low = prim_a.lower()
+
+    def _score(row):
+        rt = _clean_search_piece(str(row.get("trackName") or "")).lower()
+        ra = _primary_artist(str(row.get("artistName") or "")).lower()
+        rdur = float(row.get("duration") or 0.0)
+        pen = 0.0
+        if target_duration > 15.0 and rdur > 0.0:
+            diff = abs(rdur - target_duration)
+            pen += diff * 4.0 if diff <= 6.0 else (24.0 + diff * 8.0)
+        if rt != t_low:
+            pen += 12.0 if (t_low in rt or rt in t_low) else 45.0
+        if a_low and ra != a_low:
+            pen += 8.0 if (a_low in ra or ra in a_low) else 35.0
+        return pen
+
+    return min(pool, key=_score)
+
+
+def _fetch_lrclib_entry(title: str, artist: str, target_duration: float = 0.0):
     clean_t = _clean_search_piece(title)
     prim_a = _primary_artist(artist)
     if not clean_t:
         return [], "", 0.0
 
-    # 1. Exact lightweight single-track lookup (~4 KB)
+    # 1. Exact lookup with duration first (matches exact studio vs MV edit), then without duration
     if prim_a:
-        q1 = urllib.parse.urlencode({"track_name": clean_t, "artist_name": prim_a})
-        raw = _safe_https_get(f"https://lrclib.net/api/get?{q1}", ALLOWED_LYRIC_HOSTS, MAX_JSON_BYTES)
-        if raw:
+        get_queries = []
+        if target_duration > 15.0:
+            get_queries.append({"track_name": clean_t, "artist_name": prim_a, "duration": int(round(target_duration))})
+        get_queries.append({"track_name": clean_t, "artist_name": prim_a})
+        for params in get_queries:
+            q1 = urllib.parse.urlencode(params)
+            raw = _safe_https_get(f"https://lrclib.net/api/get?{q1}", ALLOWED_LYRIC_HOSTS, MAX_JSON_BYTES)
+            if not raw:
+                continue
             try:
                 obj = json.loads(raw.decode("utf-8", errors="replace"))
-                if isinstance(obj, dict) and (obj.get("syncedLyrics") or obj.get("plainLyrics")):
+                if isinstance(obj, dict) and obj.get("syncedLyrics"):
+                    rdur = float(obj.get("duration") or 0.0)
+                    if target_duration > 15.0 and rdur > 0.0 and abs(rdur - target_duration) > 5.0 and "duration" not in params:
+                        break
                     return (
                         parse_lrc(obj.get("syncedLyrics") or ""),
                         (obj.get("plainLyrics") or "").strip(),
-                        float(obj.get("duration") or 0.0),
+                        rdur,
                     )
             except Exception:
                 pass
 
-    # 2. Structured search with cleaned primary artist + title, then general query fallback
+    # 2. Structured search scored by closest duration + title/artist accuracy
     search_urls = []
     if prim_a:
         search_urls.append("https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": clean_t, "artist_name": prim_a}))
@@ -256,9 +316,7 @@ def _fetch_lrclib_entry(title: str, artist: str):
             rows = json.loads(raw.decode("utf-8", errors="replace"))
             if not isinstance(rows, list) or not rows:
                 continue
-            best = next((r for r in rows if r.get("syncedLyrics")), None)
-            if best is None:
-                best = next((r for r in rows if r.get("plainLyrics")), None)
+            best = _pick_best_lrclib_row(rows, clean_t, prim_a, target_duration)
             if best is not None:
                 return (
                     parse_lrc(best.get("syncedLyrics") or ""),
@@ -291,10 +349,31 @@ class SmtcController:
         self._win32_track_key = ""
         self._win32_elapsed = 0.0
         self._win32_last_ts = 0.0
+        self._on_change_cb = None
+        self._mgr_tokens = []
+        self._bound_sessions = {}
+        self._optimistic_play = None
+        self._last_pushed_sig = None
+        self._prev_playing_ids = set()
         self._stop_evt = threading.Event()
         self._wake_evt = threading.Event()
         self._poll_thread = threading.Thread(target=self._bg_poll_loop, daemon=True)
         self._poll_thread.start()
+
+    def set_change_callback(self, cb):
+        self._on_change_cb = cb
+
+    def _notify_change_cb(self):
+        cb = self._on_change_cb
+        if cb is not None and not self._stop_evt.is_set():
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _on_smtc_event(self, *_args):
+        if not self._stop_evt.is_set():
+            self._wake_evt.set()
 
     def _run(self, coro, timeout=1.0):
         if not HAS_WINRT:
@@ -317,16 +396,54 @@ class SmtcController:
     async def _ensure_mgr(self):
         if self._mgr is None:
             self._mgr = await asyncio.wait_for(MediaManager.request_async(), timeout=1.5)
+            for add_name, rem_name in (
+                ("add_sessions_changed", "remove_sessions_changed"),
+                ("add_current_session_changed", "remove_current_session_changed"),
+            ):
+                try:
+                    tok = getattr(self._mgr, add_name)(self._on_smtc_event)
+                    self._mgr_tokens.append((rem_name, tok))
+                except Exception:
+                    pass
         return self._mgr
+
+    def _sync_session_event_bindings(self, smtc_pairs):
+        active_map = {info.app_id: sess for sess, info in smtc_pairs if sess is not None}
+        for app_id in list(self._bound_sessions.keys()):
+            old_sess, tokens = self._bound_sessions[app_id]
+            if app_id not in active_map or active_map[app_id] is not old_sess:
+                for rem_name, tok in tokens:
+                    try:
+                        getattr(old_sess, rem_name)(tok)
+                    except Exception:
+                        pass
+                self._bound_sessions.pop(app_id, None)
+        for app_id, sess in active_map.items():
+            if app_id in self._bound_sessions:
+                continue
+            tokens = []
+            for add_name, rem_name in (
+                ("add_playback_info_changed", "remove_playback_info_changed"),
+                ("add_media_properties_changed", "remove_media_properties_changed"),
+                ("add_timeline_properties_changed", "remove_timeline_properties_changed"),
+            ):
+                try:
+                    tok = getattr(sess, add_name)(self._on_smtc_event)
+                    tokens.append((rem_name, tok))
+                except Exception:
+                    pass
+            self._bound_sessions[app_id] = (sess, tokens)
 
     def _bg_poll_loop(self):
         while not self._stop_evt.is_set():
+            self._wake_evt.clear()
             try:
                 self._do_refresh_cycle(self._latest_peak)
             except Exception:
                 pass
-            self._wake_evt.wait(1.1)
-            self._wake_evt.clear()
+            if self._wake_evt.wait(0.85):
+                if not self._stop_evt.is_set():
+                    time.sleep(0.04)
 
     async def _read_thumbnail_bytes(self, thumb_ref, cache_key: str) -> bytes:
         if cache_key in self._thumb_cache:
@@ -350,14 +467,15 @@ class SmtcController:
         except Exception:
             return b""
 
-    def _ensure_online_enrichment(self, title: str, artist: str, need_art: bool):
+    def _ensure_online_enrichment(self, title: str, artist: str, need_art: bool, duration_sec: float = 0.0):
         if not self._settings.get("online_media_enrichment", True):
             return None
         clean_t = _clean_search_piece(title)
         prim_a = _primary_artist(artist)
         if not clean_t or len(clean_t) < 2:
             return None
-        key = f"{prim_a.lower()}|{clean_t.lower()}"
+        dur_bucket = int(round(duration_sec / 3.0)) if duration_sec > 15.0 else 0
+        key = f"{prim_a.lower()}|{clean_t.lower()}|{dur_bucket}"
         with self._lock:
             if key in self._enrichment_cache:
                 return self._enrichment_cache[key]
@@ -371,7 +489,7 @@ class SmtcController:
             plain = ""
             duration = 0.0
             try:
-                synced, plain, duration = _fetch_lrclib_entry(title, artist)
+                synced, plain, duration = _fetch_lrclib_entry(title, artist, target_duration=duration_sec)
                 if need_art:
                     q = f"{prim_a} {clean_t}".strip() if prim_a else clean_t
                     it_url = "https://itunes.apple.com/search?" + urllib.parse.urlencode({"term": q[:96], "entity": "song", "limit": 1})
@@ -427,6 +545,7 @@ class SmtcController:
                 pos_sec = 0.0
                 dur_sec = 0.0
                 can_seek = False
+                cap_mono = time.monotonic()
                 try:
                     tl = s.get_timeline_properties()
                     if tl is not None:
@@ -437,6 +556,7 @@ class SmtcController:
                             start_sec = start_s
                             dur_sec = end_s - start_s
                             pos_sec = max(0.0, pos_s - start_s)
+                            cap_mono = time.monotonic()
                             if is_playing and tl.last_updated_time is not None:
                                 now_dt = tl.last_updated_time.__class__.now(tl.last_updated_time.tzinfo)
                                 delta = (now_dt - tl.last_updated_time).total_seconds()
@@ -466,11 +586,13 @@ class SmtcController:
                         start_sec=start_sec,
                         position_sec=pos_sec,
                         duration_sec=dur_sec,
+                        captured_monotonic=cap_mono,
                         can_seek=can_seek,
                     ),
                 ))
             except Exception:
                 continue
+        self._sync_session_event_bindings(result)
         return result
 
     def _probe_win32_and_web_fallbacks(self, smtc_pairs, audio_peak: float):
@@ -490,8 +612,10 @@ class SmtcController:
                 any_smtc_playing = any(info.is_playing for _s, info in smtc_pairs)
                 display_name = pref_name or proc_key.capitalize()
                 title, artist = _parse_window_track_title(win_title, display_name)
-                audio_active = bool(sess_match and sess_match["active"])
-                is_playing = audio_active or (audio_peak >= 0.0025 and not any_smtc_playing and title != display_name)
+                if sess_match is not None:
+                    is_playing = bool(sess_match["active"])
+                else:
+                    is_playing = (audio_peak >= 0.0025 and not any_smtc_playing and title != display_name)
 
                 now = time.monotonic()
                 track_key = f"{artist}|{title}"
@@ -518,6 +642,7 @@ class SmtcController:
                         thumbnail_bytes=thumb,
                         position_sec=self._win32_elapsed,
                         duration_sec=0.0,
+                        captured_monotonic=now,
                         can_seek=False,
                     ),
                 ))
@@ -567,6 +692,30 @@ class SmtcController:
 
         all_pairs = list(smtc_pairs) + extra_pairs
 
+        now_mono = time.monotonic()
+        with self._lock:
+            opt = self._optimistic_play
+            prev_selected = self._cached_selected
+        if opt is not None:
+            opt_id, opt_playing, opt_deadline = opt
+            if now_mono >= opt_deadline:
+                with self._lock:
+                    if self._optimistic_play == opt:
+                        self._optimistic_play = None
+            else:
+                for _s, info in all_pairs:
+                    if info.app_id == opt_id:
+                        if info.is_playing == opt_playing:
+                            with self._lock:
+                                if self._optimistic_play == opt:
+                                    self._optimistic_play = None
+                        else:
+                            info.is_playing = opt_playing
+                            if not opt_playing and prev_selected is not None and prev_selected.app_id == opt_id:
+                                info.position_sec = prev_selected.position_sec
+                                info.captured_monotonic = prev_selected.captured_monotonic
+                        break
+
         def _sort_key(pair):
             info = pair[1]
             is_pref = bool(pref_key and (pref_key in info.app_id.lower() or pref_key in info.app_name.lower()))
@@ -583,9 +732,15 @@ class SmtcController:
             infos = [p[1] for p in all_pairs]
             if not infos:
                 self._selected_app_id = None
+                self._manual_selected_id = None
+                self._prev_playing_ids = set()
                 self._cached_infos = []
                 self._cached_selected = None
                 return [], None
+
+            cur_playing_ids = {i.app_id for i in infos if i.is_playing}
+            newly_started = [i for i in infos if i.is_playing and i.app_id not in self._prev_playing_ids]
+            self._prev_playing_ids = cur_playing_ids
 
             selected = None
             if self._manual_selected_id:
@@ -595,6 +750,13 @@ class SmtcController:
                         self._selected_app_id = info.app_id
                         break
                 if selected is None:
+                    self._manual_selected_id = None
+
+            if newly_started:
+                fresh = newly_started[0]
+                if selected is None or (fresh.app_id != selected.app_id and not selected.is_playing):
+                    selected = fresh
+                    self._selected_app_id = fresh.app_id
                     self._manual_selected_id = None
 
             if selected is None and self._selected_app_id:
@@ -608,7 +770,12 @@ class SmtcController:
                 self._selected_app_id = selected.app_id
 
         if selected is not None and selected.title != selected.app_name:
-            enriched = self._ensure_online_enrichment(selected.title, selected.artist, need_art=(not selected.thumbnail_bytes))
+            enriched = self._ensure_online_enrichment(
+                selected.title,
+                selected.artist,
+                need_art=(not selected.thumbnail_bytes),
+                duration_sec=selected.duration_sec,
+            )
             if enriched:
                 if not selected.thumbnail_bytes and enriched["art"]:
                     selected.thumbnail_bytes = enriched["art"]
@@ -620,19 +787,33 @@ class SmtcController:
                     selected.duration_sec = enriched["duration"]
                     selected.position_sec = min(selected.position_sec, selected.duration_sec)
 
+        sig = (
+            (selected.app_id, selected.is_playing, selected.title, selected.artist, len(selected.synced_lyrics))
+            if selected is not None
+            else None,
+            len(infos),
+        )
+        changed = False
         with self._lock:
             self._cached_infos = infos
             self._cached_selected = selected
+            if sig != self._last_pushed_sig:
+                self._last_pushed_sig = sig
+                changed = True
+        if changed:
+            self._notify_change_cb()
         return infos, selected
 
     def select_session(self, app_id: str):
         with self._lock:
             self._selected_app_id = app_id
             self._manual_selected_id = app_id
+            self._last_pushed_sig = None
             for _s, info in self._sessions_cache:
                 if info.app_id == app_id:
                     self._cached_selected = info
                     break
+        self._notify_change_cb()
         self._wake_evt.set()
 
     def cycle_session(self, delta: int = 1):
@@ -644,7 +825,9 @@ class SmtcController:
             nxt = ids[(cur + delta) % len(ids)]
             self._selected_app_id = nxt
             self._manual_selected_id = nxt
+            self._last_pushed_sig = None
             self._cached_selected = self._sessions_cache[(cur + delta) % len(ids)][1]
+        self._notify_change_cb()
         self._wake_evt.set()
 
     def _get_target_pair(self):
@@ -656,42 +839,96 @@ class SmtcController:
                     return pair
             return self._sessions_cache[0]
 
+    async def _toggle_and_wake(self, session, want_playing: bool):
+        handled = False
+        try:
+            res = await (session.try_play_async() if want_playing else session.try_pause_async())
+            handled = bool(res)
+        except Exception:
+            handled = False
+        if not handled:
+            try:
+                handled = bool(await session.try_toggle_play_pause_async())
+            except Exception:
+                handled = False
+        if not handled:
+            send_global_media_key(VK_MEDIA_PLAY_PAUSE)
+        await asyncio.sleep(0.08)
+        self._wake_evt.set()
+
+    async def _skip_and_wake(self, session, forward: bool):
+        handled = False
+        try:
+            res = await (session.try_skip_next_async() if forward else session.try_skip_previous_async())
+            handled = bool(res)
+        except Exception:
+            handled = False
+        if not handled:
+            send_global_media_key(VK_MEDIA_NEXT_TRACK if forward else VK_MEDIA_PREV_TRACK)
+        await asyncio.sleep(0.08)
+        self._wake_evt.set()
+
     def toggle_play_pause(self) -> bool:
         session, info = self._get_target_pair()
         if info is None:
-            return False
-        if info.source == "win32":
-            ok = send_app_media_command(info.hwnd, APPCOMMAND_MEDIA_PLAY_PAUSE)
-            self._wake_evt.set()
+            ok = send_global_media_key(VK_MEDIA_PLAY_PAUSE)
+            threading.Timer(0.18, self._wake_evt.set).start()
             return ok
-        ok = self._dispatch(session.try_toggle_play_pause_async())
-        self._wake_evt.set()
+        now = time.monotonic()
+        new_playing = not info.is_playing
+        with self._lock:
+            info.position_sec = info.live_position()
+            info.captured_monotonic = now
+            info.is_playing = new_playing
+            self._optimistic_play = (info.app_id, new_playing, now + 0.90)
+            self._last_pushed_sig = None
+        if info.source == "win32" or session is None:
+            ok = send_app_media_command(info.hwnd, APPCOMMAND_MEDIA_PLAY_PAUSE) if info.hwnd else False
+            if not ok:
+                ok = send_global_media_key(VK_MEDIA_PLAY_PAUSE)
+            self._notify_change_cb()
+            threading.Timer(0.18, self._wake_evt.set).start()
+            return ok
+        ok = self._dispatch(self._toggle_and_wake(session, new_playing))
+        if not ok:
+            ok = send_global_media_key(VK_MEDIA_PLAY_PAUSE)
+        self._notify_change_cb()
         return ok
 
     def next_track(self) -> bool:
         session, info = self._get_target_pair()
         if info is None:
-            return False
-        if info.source == "win32":
-            self._win32_elapsed = 0.0
-            ok = send_app_media_command(info.hwnd, APPCOMMAND_MEDIA_NEXTTRACK)
-            self._wake_evt.set()
+            ok = send_global_media_key(VK_MEDIA_NEXT_TRACK)
+            threading.Timer(0.18, self._wake_evt.set).start()
             return ok
-        ok = self._dispatch(session.try_skip_next_async())
-        self._wake_evt.set()
+        if info.source == "win32" or session is None:
+            self._win32_elapsed = 0.0
+            ok = send_app_media_command(info.hwnd, APPCOMMAND_MEDIA_NEXTTRACK) if info.hwnd else False
+            if not ok:
+                ok = send_global_media_key(VK_MEDIA_NEXT_TRACK)
+            threading.Timer(0.18, self._wake_evt.set).start()
+            return ok
+        ok = self._dispatch(self._skip_and_wake(session, True))
+        if not ok:
+            ok = send_global_media_key(VK_MEDIA_NEXT_TRACK)
         return ok
 
     def prev_track(self) -> bool:
         session, info = self._get_target_pair()
         if info is None:
-            return False
-        if info.source == "win32":
-            self._win32_elapsed = 0.0
-            ok = send_app_media_command(info.hwnd, APPCOMMAND_MEDIA_PREVIOUSTRACK)
-            self._wake_evt.set()
+            ok = send_global_media_key(VK_MEDIA_PREV_TRACK)
+            threading.Timer(0.18, self._wake_evt.set).start()
             return ok
-        ok = self._dispatch(session.try_skip_previous_async())
-        self._wake_evt.set()
+        if info.source == "win32" or session is None:
+            self._win32_elapsed = 0.0
+            ok = send_app_media_command(info.hwnd, APPCOMMAND_MEDIA_PREVIOUSTRACK) if info.hwnd else False
+            if not ok:
+                ok = send_global_media_key(VK_MEDIA_PREV_TRACK)
+            threading.Timer(0.18, self._wake_evt.set).start()
+            return ok
+        ok = self._dispatch(self._skip_and_wake(session, False))
+        if not ok:
+            ok = send_global_media_key(VK_MEDIA_PREV_TRACK)
         return ok
 
     def seek_to(self, seconds: float) -> bool:
@@ -710,8 +947,23 @@ class SmtcController:
         return False
 
     def close(self):
+        self._on_change_cb = None
         self._stop_evt.set()
         self._wake_evt.set()
+        for _app_id, (sess, tokens) in list(self._bound_sessions.items()):
+            for rem_name, tok in tokens:
+                try:
+                    getattr(sess, rem_name)(tok)
+                except Exception:
+                    pass
+        self._bound_sessions.clear()
+        if self._mgr is not None:
+            for rem_name, tok in self._mgr_tokens:
+                try:
+                    getattr(self._mgr, rem_name)(tok)
+                except Exception:
+                    pass
+        self._mgr_tokens.clear()
         try:
             self._loop.call_soon_threadsafe(self._loop.stop)
         except Exception:

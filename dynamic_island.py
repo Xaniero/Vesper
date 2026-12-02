@@ -3,7 +3,7 @@ import math
 import os
 import time
 from PySide6.QtCore import QEasingCurve, QFileInfo, QMimeData, QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QConicalGradient, QDrag, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
+from PySide6.QtGui import QColor, QConicalGradient, QCursor, QDrag, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient, QRegion
 from PySide6.QtWidgets import (
     QApplication,
     QFileIconProvider,
@@ -442,17 +442,46 @@ class AppleMusicLyricsView(QWidget):
         self.update()
 
     def set_lyrics_state(self, track_key: str, synced_lines: list, pos_sec: float, dur_sec: float, is_playing: bool):
+        now = time.monotonic()
+        incoming_pos = max(0.0, float(pos_sec or 0.0))
+        was_playing = self._is_playing
         changed_track = (track_key != self._track_key or len(synced_lines) != len(self._lines))
         if changed_track:
             self._track_key = track_key
             self._lines = list(synced_lines or [])
             self._manual_scroll = False
             self._active_idx = -1
-        self._base_pos = max(0.0, float(pos_sec or 0.0))
-        self._base_ts = time.monotonic()
+            self._base_pos = incoming_pos
+            self._base_ts = now
+        elif was_playing and is_playing:
+            cur_raw = self._raw_live_pos()
+            drift = incoming_pos - cur_raw
+            if abs(drift) >= 0.45:
+                self._base_pos = incoming_pos
+                self._base_ts = now
+            elif abs(drift) >= 0.08:
+                self._base_pos = max(0.0, cur_raw + drift * 0.40)
+                self._base_ts = now
+        else:
+            self._base_pos = incoming_pos
+            self._base_ts = now
         self._duration = max(0.0, float(dur_sec or 0.0))
         self._is_playing = bool(is_playing)
         self._recompute_active_and_target(snap_scroll=(changed_track or not self._settings.get("lyrics_animations", True)))
+        self._sync_timer()
+        self.update()
+
+    def set_playing(self, is_playing: bool):
+        self._base_pos = self._raw_live_pos()
+        self._base_ts = time.monotonic()
+        self._is_playing = bool(is_playing)
+        self._sync_timer()
+        self.update()
+
+    def refresh_sync(self):
+        if not self._lines:
+            return
+        self._recompute_active_and_target(snap_scroll=not self._settings.get("lyrics_animations", True))
         self._sync_timer()
         self.update()
 
@@ -465,10 +494,17 @@ class AppleMusicLyricsView(QWidget):
         self._sync_timer()
         self.update()
 
-    def _live_pos(self) -> float:
+    def _raw_live_pos(self) -> float:
         pos = self._base_pos
         if self._is_playing:
             pos += max(0.0, time.monotonic() - self._base_ts)
+        if self._duration > 0.0:
+            pos = min(self._duration, pos)
+        return max(0.0, pos)
+
+    def _live_pos(self) -> float:
+        offset_sec = float(self._settings.get("lyrics_offset_ms", 0) or 0) / 1000.0
+        pos = max(0.0, self._raw_live_pos() + offset_sec)
         if self._duration > 0.0:
             pos = min(self._duration, pos)
         return pos
@@ -533,7 +569,7 @@ class AppleMusicLyricsView(QWidget):
         pos = self._live_pos()
         idx = -1
         for i, (ts, _txt) in enumerate(self._lines):
-            if ts <= pos + 0.18:
+            if ts <= pos + 0.06:
                 idx = i
             else:
                 break
@@ -680,7 +716,7 @@ class AppleMusicLyricsView(QWidget):
                 nxt_ts = self._lines[self._active_idx + 1][0]
             else:
                 nxt_ts = max(cur_ts + 4.0, self._duration)
-            span = max(0.65, min(14.0, nxt_ts - cur_ts))
+            span = max(0.55, min(9.5, (nxt_ts - cur_ts) * 0.92))
             sweep_ratio = max(0.0, min(1.0, (pos - cur_ts) / span))
 
         acc = QColor(theme.t("accent"))
@@ -794,6 +830,7 @@ class DynamicIslandWindow(QWidget):
         self._dragging_out = False
         self._hovered = False
         self._drop_hover = False
+        self._expanded_at = 0.0
         self._toast_text = ""
 
         self._toast_timer = QTimer(self)
@@ -821,6 +858,8 @@ class DynamicIslandWindow(QWidget):
         self._anim = QPropertyAnimation(self._pill, b"geometry", self)
         self._anim.setDuration(260)
         self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(lambda _v: self._sync_window_mask())
+        self._anim.finished.connect(self._sync_window_mask)
 
         self._clipboard.subscribe(self._rebuild_clipboard_view)
         self.apply_theme()
@@ -878,8 +917,9 @@ class DynamicIslandWindow(QWidget):
         top.setSpacing(8)
 
         self._switch_btn = QPushButton("")
+        self._switch_btn.setMinimumHeight(24)
         self._switch_btn.setCursor(Qt.PointingHandCursor)
-        self._switch_btn.setToolTip("Pilih sumber pemutar media lain")
+        self._switch_btn.setToolTip("Klik untuk mengganti aplikasi media yang aktif di Dynamic Island")
         self._switch_btn.clicked.connect(self._open_media_source_menu)
         self._switch_btn.hide()
 
@@ -1207,6 +1247,7 @@ class DynamicIslandWindow(QWidget):
             self._set_tab("media")
         if self._tab == "pomodoro" and not show_pomo:
             self._set_tab("media")
+        self._lyrics_view.refresh_sync()
         if self._state == "expanded":
             self._animate_to_current()
 
@@ -1512,9 +1553,23 @@ class DynamicIslandWindow(QWidget):
     def _set_dragging_out(self, active: bool):
         self._dragging_out = active
 
+    def _sync_window_mask(self, rect: QRect = None):
+        r = rect if rect is not None else self._pill.geometry()
+        if r.width() < 4 or r.height() < 4:
+            return
+        pad = 6 if self._state == "handle" else 4
+        masked = r.adjusted(-pad, -pad, pad, pad).intersected(self.rect())
+        if not masked.isEmpty():
+            self.setMask(QRegion(masked))
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == event.Type.ActivationChange and not self.isActiveWindow() and self._state == "expanded" and not self._dragging_out:
+            if (time.monotonic() - self._expanded_at) < 0.35:
+                return
+            local_cursor = self.mapFromGlobal(QCursor.pos())
+            if self._pill.geometry().adjusted(-8, -8, 8, 8).contains(local_cursor):
+                return
             self._apply_state("collapsed", animate=True, persist=False)
 
     def dragEnterEvent(self, event):
@@ -1659,13 +1714,17 @@ class DynamicIslandWindow(QWidget):
         self._anim.stop()
         if not self._settings.get("ui_animations", True):
             self._pill.setGeometry(target)
+            self._sync_window_mask(target)
             return
+        self._sync_window_mask(self._pill.geometry().united(target))
         self._anim.setStartValue(self._pill.geometry())
         self._anim.setEndValue(target)
         self._anim.start()
 
     def _apply_state(self, new_state: str, animate: bool = True, persist: bool = False):
         self._state = new_state
+        if new_state == "expanded":
+            self._expanded_at = time.monotonic()
         if persist:
             self._settings["island_hidden_handle"] = (new_state == "handle")
             save_settings(self._settings)
@@ -1675,14 +1734,18 @@ class DynamicIslandWindow(QWidget):
         target = self._pill_rect(new_state, self._media_visible)
         if animate and self._settings.get("ui_animations", True):
             self._anim.stop()
+            self._sync_window_mask(self._pill.geometry().united(target))
             self._anim.setStartValue(self._pill.geometry())
             self._anim.setEndValue(target)
             self._anim.start()
         else:
             self._pill.setGeometry(target)
+            self._sync_window_mask(target)
 
         if new_state == "expanded":
             self._quick_sync_media()
+            self.raise_()
+            self.nudge_topmost()
             self.activateWindow()
         self._sync_animation_timers()
 
@@ -1698,6 +1761,7 @@ class DynamicIslandWindow(QWidget):
                 self._animate_to_current()
             else:
                 self._pill.setGeometry(self._pill_rect(self._state, visible))
+                self._sync_window_mask()
 
     def _on_lyric_clicked(self, ts: float):
         if not self._settings.get("lyrics_click_seek", True):
@@ -1707,13 +1771,15 @@ class DynamicIslandWindow(QWidget):
         if not self._current_media.can_seek or self._current_media.duration_sec <= 0:
             self.show_toast(f"{self._current_media.app_name} belum mendukung lompat waktu dari lirik")
             return
-        ok = self._smtc.seek_to(ts)
+        offset_sec = float(self._settings.get("lyrics_offset_ms", 0) or 0) / 1000.0
+        target_ts = max(0.0, min(self._current_media.duration_sec, ts - offset_sec))
+        ok = self._smtc.seek_to(target_ts)
         if ok:
-            rem = max(0.0, self._current_media.duration_sec - ts)
+            rem = max(0.0, self._current_media.duration_sec - target_ts)
             self._pos_lbl.setText(f"-{format_duration(rem)}")
-            val = int(round((ts / self._current_media.duration_sec) * 1000.0))
+            val = int(round((target_ts / self._current_media.duration_sec) * 1000.0))
             self._seek_slider.setValue(max(0, min(1000, val)))
-            self._lyrics_view.jump_preview_position(ts)
+            self._lyrics_view.jump_preview_position(target_ts)
             QTimer.singleShot(280, self._quick_sync_media)
 
     def _on_seek_click_jump(self, val: int):
@@ -1745,10 +1811,12 @@ class DynamicIslandWindow(QWidget):
         QTimer.singleShot(260, self._quick_sync_media)
 
     def _do_toggle_play(self):
-        self._smtc.toggle_play_pause()
+        if not self._smtc.toggle_play_pause():
+            return
         self._is_playing = not self._is_playing
+        self._lyrics_view.set_playing(self._is_playing)
         self._refresh_transport_icons()
-        QTimer.singleShot(260, self._quick_sync_media)
+        self._sync_animation_timers()
 
     def _do_next(self):
         self._smtc.next_track()
@@ -1776,7 +1844,11 @@ class DynamicIslandWindow(QWidget):
                 self._smtc.select_session(actions[chosen])
                 self._quick_sync_media()
         finally:
+            self._expanded_at = time.monotonic()
             self._dragging_out = False
+            self.raise_()
+            self.nudge_topmost()
+            self.activateWindow()
 
     def _quick_sync_media(self):
         peak = self._volume.get_audio_peak()
@@ -1792,15 +1864,22 @@ class DynamicIslandWindow(QWidget):
         self._sessions_list = list(sessions or [])
         now_ts = time.monotonic()
         audio_emitting = (peak >= AUDIO_PEAK_THRESHOLD and not self._volume.get_mute())
-        if audio_emitting or (current is not None and current.is_playing):
+        if current is not None:
+            if current.is_playing:
+                self._last_audio_ts = now_ts
+        elif audio_emitting:
             self._last_audio_ts = now_ts
 
         within_hold = (now_ts - self._last_audio_ts) <= AUDIO_HOLD_SECONDS and self._last_audio_ts > 0.0
-        show_media = bool(current is not None and (current.is_playing or within_hold)) or audio_emitting
+        keep_expanded_paused = (self._state == "expanded" and self._tab == "media" and current is not None)
+        show_media = bool(
+            (current is not None and (current.is_playing or within_hold or keep_expanded_paused))
+            or (current is None and audio_emitting)
+        )
         self._switch_btn.setVisible(len(sessions) > 1)
 
         if current is not None and show_media:
-            self._is_playing = bool(current.is_playing or audio_emitting)
+            self._is_playing = bool(current.is_playing)
             short_title = current.title if len(current.title) <= 23 else current.title[:22] + "..."
             self._track_lbl.setText(short_title)
             self._exp_song.setText(current.title[:24] + ("..." if len(current.title) > 24 else ""))
@@ -1810,12 +1889,13 @@ class DynamicIslandWindow(QWidget):
             self._mini_disc.set_cover_bytes(current.thumbnail_bytes, art_key)
             self._big_disc.set_cover_bytes(current.thumbnail_bytes, art_key)
 
+            live_pos = current.live_position()
             if current.duration_sec > 0:
-                rem = max(0.0, current.duration_sec - current.position_sec)
+                rem = max(0.0, current.duration_sec - live_pos)
                 self._pos_lbl.setText(f"-{format_duration(rem)}")
                 self._dur_lbl.setText(format_duration(current.duration_sec))
             else:
-                self._pos_lbl.setText(format_duration(current.position_sec))
+                self._pos_lbl.setText(format_duration(live_pos))
                 self._dur_lbl.setText("--:--")
 
             seekable = bool(current.can_seek and current.duration_sec > 0)
@@ -1827,14 +1907,14 @@ class DynamicIslandWindow(QWidget):
                 else f"{current.app_name} standar tidak membuka kontrol geser waktu ke Windows (seek aktif otomatis di Spotify, YouTube Music & Browser)"
             )
             if not self._seeking:
-                val = int(round((current.position_sec / current.duration_sec) * 1000.0)) if current.duration_sec > 0 else 0
+                val = int(round((live_pos / current.duration_sec) * 1000.0)) if current.duration_sec > 0 else 0
                 self._seek_slider.setValue(max(0, min(1000, val)))
 
             if current.synced_lyrics:
                 self._lyrics_view.set_lyrics_state(
                     f"{current.app_id}|{current.title}",
                     current.synced_lyrics,
-                    current.position_sec,
+                    live_pos,
                     current.duration_sec,
                     self._is_playing,
                 )
@@ -1883,6 +1963,9 @@ class DynamicIslandWindow(QWidget):
         self._spectrum.set_active(collapsed_anim, min(1.0, 0.38 + self._last_peak * 3.0))
         self._big_disc.set_playing(expanded_anim)
         self._lyrics_view.set_expanded_active(self._state == "expanded" and self._tab == "media")
+
+    def update_media_push(self, media_sessions, active_media, peak: float):
+        self._apply_media_info(media_sessions, active_media, peak)
 
     def update_snapshot(self, snap, media_sessions, active_media):
         now = datetime.now()

@@ -84,6 +84,7 @@ def default_settings():
         "ui_animations": True,
         "lyrics_animations": True,
         "lyrics_click_seek": True,
+        "lyrics_offset_ms": 0,
         "dock_style": "pills",
         "dock_magnify": True,
         "dock_show_search": True,
@@ -324,6 +325,8 @@ def load_settings():
                 merged[key] = max(135, min(252, val))
             elif key == "glass_radius" and isinstance(val, int):
                 merged[key] = max(8, min(26, val))
+            elif key == "lyrics_offset_ms" and isinstance(val, int) and not isinstance(val, bool):
+                merged[key] = max(-2000, min(2000, val))
             elif key == "dock_style" and val in ("pills", "bar", "capsule"):
                 merged[key] = val
             elif key == "widget_layout_mode" and val in ("free", "locked", "snap"):
@@ -382,6 +385,7 @@ PROFILE_EXPORT_KEYS = (
     "ui_animations",
     "lyrics_animations",
     "lyrics_click_seek",
+    "lyrics_offset_ms",
     "dock_style",
     "dock_magnify",
     "dock_width_percent",
@@ -493,6 +497,8 @@ def import_profile_from_file(target_settings: dict, file_path: str):
                 target_settings[k] = max(135, min(252, v))
             elif k == "glass_radius" and isinstance(v, int):
                 target_settings[k] = max(8, min(26, v))
+            elif k == "lyrics_offset_ms" and isinstance(v, int) and not isinstance(v, bool):
+                target_settings[k] = max(-2000, min(2000, v))
             elif k == "dock_style" and v in ("pills", "bar", "capsule"):
                 target_settings[k] = v
             elif k == "widget_layout_mode" and v in ("free", "locked", "snap"):
