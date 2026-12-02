@@ -110,6 +110,11 @@ def default_settings():
         "island_show_pomodoro": True,
         "island_surface_style": "solid",
         "island_bg_color": "",
+        "widget_surface_style": "glass",
+        "widget_bg_color": "",
+        "widget_tile_styles": {},
+        "dock_surface_style": "glass",
+        "dock_bg_color": "",
         "widgets_topmost": False,
         "widgets_locked": False,
         "widget_layout_mode": "snap",
@@ -300,10 +305,21 @@ def load_settings():
                 merged[key] = max(2, min(14, val))
             elif key == "custom_accent":
                 merged[key] = validate_hex_color(str(val))
-            elif key == "island_surface_style" and val in ("solid", "glass"):
+            elif key in ("island_surface_style", "widget_surface_style", "dock_surface_style") and val in ("solid", "glass"):
                 merged[key] = val
-            elif key == "island_bg_color":
+            elif key in ("island_bg_color", "widget_bg_color", "dock_bg_color"):
                 merged[key] = validate_hex_color(str(val))
+            elif key == "widget_tile_styles" and isinstance(val, dict):
+                valid_tiles = {"clock", "weather", "system", "media", "battery", "calendar", "favorites", "searchbar"}
+                clean_ts = {}
+                for tk, spec in val.items():
+                    if tk in valid_tiles and isinstance(spec, dict):
+                        st = str(spec.get("style") or "").strip().lower()
+                        st = st if st in ("solid", "glass") else ""
+                        col = validate_hex_color(str(spec.get("color") or ""))
+                        if st or col:
+                            clean_ts[tk] = {"style": st, "color": col}
+                merged["widget_tile_styles"] = clean_ts
             elif key == "glass_opacity" and isinstance(val, int):
                 merged[key] = max(135, min(252, val))
             elif key == "glass_radius" and isinstance(val, int):
@@ -398,6 +414,11 @@ PROFILE_EXPORT_KEYS = (
     "island_show_pomodoro",
     "island_surface_style",
     "island_bg_color",
+    "widget_surface_style",
+    "widget_bg_color",
+    "widget_tile_styles",
+    "dock_surface_style",
+    "dock_bg_color",
     "widget_layout_mode",
     "widget_clock",
     "widget_system",
@@ -452,11 +473,22 @@ def import_profile_from_file(target_settings: dict, file_path: str):
                 continue
             v = incoming[k]
             dv = defaults[k]
-            if k in ("custom_accent", "island_bg_color", "todo_color_far", "todo_color_soon", "todo_color_urgent", "ext_cal_color"):
+            if k in ("custom_accent", "island_bg_color", "widget_bg_color", "dock_bg_color", "todo_color_far", "todo_color_soon", "todo_color_urgent", "ext_cal_color"):
                 hx = validate_hex_color(str(v))
-                target_settings[k] = hx if hx else ("" if k in ("custom_accent", "island_bg_color") else dv)
-            elif k == "island_surface_style" and v in ("solid", "glass"):
+                target_settings[k] = hx if hx else ("" if k in ("custom_accent", "island_bg_color", "widget_bg_color", "dock_bg_color") else dv)
+            elif k in ("island_surface_style", "widget_surface_style", "dock_surface_style") and v in ("solid", "glass"):
                 target_settings[k] = v
+            elif k == "widget_tile_styles" and isinstance(v, dict):
+                valid_tiles = {"clock", "weather", "system", "media", "battery", "calendar", "favorites", "searchbar"}
+                clean_ts = {}
+                for tk, spec in v.items():
+                    if tk in valid_tiles and isinstance(spec, dict):
+                        st = str(spec.get("style") or "").strip().lower()
+                        st = st if st in ("solid", "glass") else ""
+                        col = validate_hex_color(str(spec.get("color") or ""))
+                        if st or col:
+                            clean_ts[tk] = {"style": st, "color": col}
+                target_settings[k] = clean_ts
             elif k == "glass_opacity" and isinstance(v, int):
                 target_settings[k] = max(135, min(252, v))
             elif k == "glass_radius" and isinstance(v, int):

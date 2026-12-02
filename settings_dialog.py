@@ -349,6 +349,7 @@ class WeatherLocationDialog(QDialog):
 class VesperSettingsDialog(QDialog):
     NAV_ITEMS = (
         ("umum", "Umum", "settings", "Modul Utama & Pintasan", "Aktifkan atau nonaktifkan modul inti Vesper sesuai alur kerja Anda."),
+        ("studio", "Studio Warna", "eyedropper", "Studio Warna Total & Per Komponen", "Ubah tema secara total dalam 1 klik, atau atur warna Widget, Dock, Dynamic Island, dan Aksen satu per satu."),
         ("tema", "Tema & Kaca", "sun", "Tema & Material Kaca", "Sesuaikan warna aksen, kepadatan kaca, kelengkungan sudut, dan efek kilau."),
         ("taskbar", "Taskbar", "windows", "Floating Taskbar", "Pilih gaya taskbar, ukuran panjang dan tinggi, serta elemen yang tampil."),
         ("island", "Dynamic Island", "music", "Dynamic Island & Media", "Atur deteksi musik lokal maupun web, lirik sinkron, dan Clipboard Shelf."),
@@ -373,6 +374,14 @@ class VesperSettingsDialog(QDialog):
         self._dock_style_btns = {}
         self._island_style_btns = {}
         self._island_color_btns = []
+        self._studio_pack_btns = {}
+        self._studio_comp_controls = {}
+        self._widget_page_style_btns = {}
+        self._widget_page_color_btns = []
+        self._tile_selector_btns = {}
+        self._tile_style_btns = {}
+        self._tile_color_btns = []
+        self._selected_tile_key = "clock"
         self._wmode_btns = {}
         self._todo_icon_btns = {}
         self._todo_color_swatches = {}
@@ -396,6 +405,15 @@ class VesperSettingsDialog(QDialog):
         if self._island_surface_style not in ("solid", "glass"):
             self._island_surface_style = "solid"
         self._island_bg_color = str(settings.get("island_bg_color") or "")
+        self._widget_surface_style = str(settings.get("widget_surface_style") or "glass")
+        if self._widget_surface_style not in ("solid", "glass"):
+            self._widget_surface_style = "glass"
+        self._widget_bg_color = str(settings.get("widget_bg_color") or "")
+        self._widget_tile_styles = copy.deepcopy(settings.get("widget_tile_styles") or {})
+        self._dock_surface_style = str(settings.get("dock_surface_style") or "glass")
+        if self._dock_surface_style not in ("solid", "glass"):
+            self._dock_surface_style = "glass"
+        self._dock_bg_color = str(settings.get("dock_bg_color") or "")
         self._widget_mode = settings.get("widget_layout_mode", "snap")
         self._weather_city = str(settings.get("weather_city", ""))
         self._weather_lat = settings.get("weather_lat")
@@ -518,6 +536,7 @@ class VesperSettingsDialog(QDialog):
         self._page_index = {}
         page_builders = {
             "umum": self._build_general_page,
+            "studio": self._build_studio_page,
             "tema": self._build_theme_page,
             "taskbar": self._build_taskbar_page,
             "island": self._build_island_page,
@@ -784,6 +803,259 @@ class VesperSettingsDialog(QDialog):
 
         col.addStretch(1)
         return page
+
+    def _build_studio_page(self) -> QWidget:
+        page, col = self._make_page_container()
+
+        col.addWidget(self._make_section_heading("Tema Total (Ubah Semua Sekaligus dalam 1 Klik)"))
+        tot_note = QLabel(
+            "Menyelaraskan warna Glass Widgets, Floating Dock, Dynamic Island, dan Aksen secara bersamaan. "
+            "Pilih Frost Ice atau Pure Snow bila ingin tampilan serba putih/frost yang serasi dan tetap mudah dibaca."
+        )
+        tot_note.setWordWrap(True)
+        tot_note.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-size: 10.5px;")
+        col.addWidget(tot_note)
+
+        pack_grid = QGridLayout()
+        pack_grid.setSpacing(8)
+        for idx, (pkey, pack) in enumerate(theme.FULL_THEME_PACKS.items()):
+            btn = QPushButton(f"  {pack['label']}\n  {pack['subtitle']}")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedHeight(48)
+            btn.setIconSize(QSize(24, 24))
+            btn.clicked.connect(lambda checked=False, k=pkey: self._apply_full_theme_pack(k))
+            self._studio_pack_btns[pkey] = btn
+            pack_grid.addWidget(btn, idx // 2, idx % 2)
+        col.addLayout(pack_grid)
+
+        sync_row = QHBoxLayout()
+        sync_row.setSpacing(8)
+        btn_sync_island = QPushButton("Samakan Semua dari Dynamic Island")
+        btn_sync_island.setCursor(Qt.PointingHandCursor)
+        btn_sync_island.setStyleSheet(self._btn_css())
+        btn_sync_island.clicked.connect(self._sync_all_from_island)
+
+        btn_sync_widget = QPushButton("Samakan Semua dari Widget")
+        btn_sync_widget.setCursor(Qt.PointingHandCursor)
+        btn_sync_widget.setStyleSheet(self._btn_css())
+        btn_sync_widget.clicked.connect(self._sync_all_from_widget)
+
+        btn_reset_all = QPushButton("Reset Semua")
+        btn_reset_all.setCursor(Qt.PointingHandCursor)
+        btn_reset_all.setStyleSheet(self._btn_css())
+        btn_reset_all.clicked.connect(self._reset_all_surface_colors)
+
+        sync_row.addWidget(btn_sync_island, 1)
+        sync_row.addWidget(btn_sync_widget, 1)
+        sync_row.addWidget(btn_reset_all)
+        col.addLayout(sync_row)
+
+        col.addWidget(self._make_hairline())
+        col.addWidget(self._make_section_heading("Kustomisasi Per Komponen (Ubah 1 Per 1 Secara Terpisah)"))
+        comp_note = QLabel("Atur warna dan gaya (Liquid Glass atau Solid) tiap bagian secara mandiri tanpa memengaruhi komponen lainnya.")
+        comp_note.setWordWrap(True)
+        comp_note.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-size: 10.5px;")
+        col.addWidget(comp_note)
+
+        acc_card = QFrame()
+        acc_card.setStyleSheet("QFrame { background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,16); border-radius: 12px; }")
+        ac_lay = QVBoxLayout(acc_card)
+        ac_lay.setContentsMargins(14, 12, 14, 12)
+        ac_lay.setSpacing(8)
+        ac_head = QHBoxLayout()
+        ac_title = QLabel("Warna Aksen Global")
+        ac_title.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_primary')}; font-size: 12px; font-weight: 700;")
+        self._studio_acc_hex = QLabel("")
+        self._studio_acc_hex.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px;")
+        ac_head.addWidget(ac_title, 1)
+        ac_head.addWidget(self._studio_acc_hex)
+        ac_lay.addLayout(ac_head)
+
+        ac_row = QHBoxLayout()
+        ac_row.setSpacing(8)
+        self._studio_acc_swatch = QLabel()
+        self._studio_acc_swatch.setFixedSize(26, 26)
+        ac_pick = QPushButton("Pilih Warna Aksen...")
+        ac_pick.setCursor(Qt.PointingHandCursor)
+        ac_pick.setStyleSheet(self._btn_css())
+        ac_pick.clicked.connect(self._pick_custom_color)
+        ac_reset = QPushButton("Reset Aksen")
+        ac_reset.setCursor(Qt.PointingHandCursor)
+        ac_reset.setStyleSheet(self._btn_css())
+        ac_reset.clicked.connect(self._clear_custom_color)
+        ac_row.addWidget(self._studio_acc_swatch)
+        ac_row.addWidget(ac_pick, 1)
+        ac_row.addWidget(ac_reset)
+        ac_lay.addLayout(ac_row)
+        col.addWidget(acc_card)
+
+        for role_key, title, subtitle in (
+            ("widget", "Glass Widgets (Semua)", "Warna dan gaya Liquid Glass / Solid untuk seluruh kartu widget sekaligus"),
+            ("dock", "Floating Dock", "Warna dan gaya Liquid Glass / Solid untuk Taskbar bawah"),
+            ("island", "Dynamic Island", "Warna dan gaya Solid / Liquid Glass untuk kapsul atas layar"),
+        ):
+            col.addWidget(self._make_component_color_card(role_key, title, subtitle))
+
+        col.addWidget(self._make_hairline())
+        col.addWidget(self._make_section_heading("Kustomisasi Tiap Widget Satuan (Opsional)"))
+        tile_note = QLabel(
+            "Ingin Jam bergaya Solid Frost sementara Kalender tetap Liquid Glass Gelap? "
+            "Pilih widget tertentu di bawah lalu atur gaya dan warnanya sendiri."
+        )
+        tile_note.setWordWrap(True)
+        tile_note.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-size: 10.5px;")
+        col.addWidget(tile_note)
+
+        tile_card = QFrame()
+        tile_card.setStyleSheet("QFrame { background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,16); border-radius: 12px; }")
+        tc_lay = QVBoxLayout(tile_card)
+        tc_lay.setContentsMargins(14, 12, 14, 12)
+        tc_lay.setSpacing(9)
+
+        tile_grid = QGridLayout()
+        tile_grid.setSpacing(6)
+        tile_items = (
+            ("clock", "Jam"),
+            ("weather", "Cuaca"),
+            ("system", "Monitor PC"),
+            ("media", "Media"),
+            ("battery", "Baterai"),
+            ("calendar", "Kalender"),
+            ("favorites", "Favorites"),
+            ("searchbar", "Search Bar"),
+        )
+        for idx, (tk, tlbl) in enumerate(tile_items):
+            tb = QPushButton(tlbl)
+            tb.setCursor(Qt.PointingHandCursor)
+            tb.setFixedHeight(30)
+            tb.clicked.connect(lambda checked=False, k=tk: self._select_tile_for_studio(k))
+            self._tile_selector_btns[tk] = tb
+            tile_grid.addWidget(tb, idx // 4, idx % 4)
+        tc_lay.addLayout(tile_grid)
+
+        tm_row = QHBoxLayout()
+        tm_row.setSpacing(6)
+        for m_key, m_lbl in (("", "Ikuti Global"), ("glass", "Liquid Glass"), ("solid", "Warna Solid")):
+            mb = QPushButton(m_lbl)
+            mb.setCursor(Qt.PointingHandCursor)
+            mb.setFixedHeight(32)
+            mb.clicked.connect(lambda checked=False, mk=m_key: self._pick_tile_style(mk))
+            self._tile_style_btns[m_key] = mb
+            tm_row.addWidget(mb, 1)
+        tc_lay.addLayout(tm_row)
+
+        tsw_grid = QGridLayout()
+        tsw_grid.setSpacing(6)
+        for idx, (lbl, hx) in enumerate(theme.SURFACE_SWATCHES):
+            sb = QPushButton(f" {lbl}")
+            sb.setCursor(Qt.PointingHandCursor)
+            sb.setFixedHeight(30)
+            sb.setIconSize(QSize(11, 11))
+            sb.clicked.connect(lambda checked=False, c=hx: self._pick_tile_color(c))
+            self._tile_color_btns.append((sb, hx))
+            tsw_grid.addWidget(sb, idx // 3, idx % 3)
+        tc_lay.addLayout(tsw_grid)
+
+        tf_row = QHBoxLayout()
+        tf_row.setSpacing(8)
+        self._tile_swatch_box = QLabel()
+        self._tile_swatch_box.setFixedSize(24, 24)
+        self._tile_status_lbl = QLabel("")
+        self._tile_status_lbl.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-family: '{theme.FONT_MONO}'; font-size: 10px;")
+        t_pick = QPushButton("Pilih Warna...")
+        t_pick.setCursor(Qt.PointingHandCursor)
+        t_pick.setStyleSheet(self._btn_css())
+        t_pick.clicked.connect(self._browse_tile_color)
+        t_rst = QPushButton("Reset Widget Ini")
+        t_rst.setCursor(Qt.PointingHandCursor)
+        t_rst.setStyleSheet(self._btn_css())
+        t_rst.clicked.connect(self._reset_selected_tile_style)
+        tf_row.addWidget(self._tile_swatch_box)
+        tf_row.addWidget(self._tile_status_lbl, 1)
+        tf_row.addWidget(t_pick)
+        tf_row.addWidget(t_rst)
+        tc_lay.addLayout(tf_row)
+
+        col.addWidget(tile_card)
+
+        col.addStretch(1)
+        return page
+
+    def _make_component_color_card(self, role_key: str, title: str, subtitle: str) -> QFrame:
+        card = QFrame()
+        card.setStyleSheet("QFrame { background: rgba(255,255,255,6); border: 1px solid rgba(255,255,255,16); border-radius: 12px; }")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        h_col = QVBoxLayout()
+        h_col.setSpacing(1)
+        t_lbl = QLabel(title)
+        t_lbl.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_primary')}; font-size: 12px; font-weight: 700;")
+        s_lbl = QLabel(subtitle)
+        s_lbl.setWordWrap(True)
+        s_lbl.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-size: 10.5px;")
+        h_col.addWidget(t_lbl)
+        h_col.addWidget(s_lbl)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(5)
+        mode_btns = {}
+        for m_key, m_lbl in (("glass", "Liquid Glass"), ("solid", "Warna Solid")):
+            mb = QPushButton(m_lbl)
+            mb.setCursor(Qt.PointingHandCursor)
+            mb.setFixedHeight(30)
+            mb.setMinimumWidth(84)
+            mb.clicked.connect(lambda checked=False, rk=role_key, mk=m_key: self._pick_component_style(rk, mk))
+            mode_btns[m_key] = mb
+            mode_row.addWidget(mb)
+
+        head.addLayout(h_col, 1)
+        head.addLayout(mode_row)
+        lay.addLayout(head)
+
+        sw_grid = QGridLayout()
+        sw_grid.setSpacing(6)
+        sw_btns = []
+        for idx, (lbl, hx) in enumerate(theme.SURFACE_SWATCHES):
+            sb = QPushButton(f" {lbl}")
+            sb.setCursor(Qt.PointingHandCursor)
+            sb.setFixedHeight(30)
+            sb.setIconSize(QSize(11, 11))
+            sb.clicked.connect(lambda checked=False, rk=role_key, c=hx: self._pick_component_color(rk, c))
+            sw_btns.append((sb, hx))
+            sw_grid.addWidget(sb, idx // 3, idx % 3)
+        lay.addLayout(sw_grid)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        swatch_box = QLabel()
+        swatch_box.setFixedSize(24, 24)
+        hex_lbl = QLabel("")
+        hex_lbl.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px;")
+        pick_btn = QPushButton("Pilih Warna...")
+        pick_btn.setCursor(Qt.PointingHandCursor)
+        pick_btn.setStyleSheet(self._btn_css())
+        pick_btn.clicked.connect(lambda checked=False, rk=role_key: self._browse_component_color(rk))
+        rst_btn = QPushButton("Ikuti Default")
+        rst_btn.setCursor(Qt.PointingHandCursor)
+        rst_btn.setStyleSheet(self._btn_css())
+        rst_btn.clicked.connect(lambda checked=False, rk=role_key: self._pick_component_color(rk, ""))
+        foot.addWidget(swatch_box)
+        foot.addWidget(hex_lbl, 1)
+        foot.addWidget(pick_btn)
+        foot.addWidget(rst_btn)
+        lay.addLayout(foot)
+
+        self._studio_comp_controls[role_key] = {
+            "mode_btns": mode_btns,
+            "sw_btns": sw_btns,
+            "swatch_box": swatch_box,
+            "hex_lbl": hex_lbl,
+        }
+        return card
 
     def _build_theme_page(self) -> QWidget:
         page, col = self._make_page_container()
@@ -1141,6 +1413,59 @@ class VesperSettingsDialog(QDialog):
     def _build_widgets_page(self) -> QWidget:
         page, col = self._make_page_container()
 
+        col.addWidget(self._make_section_heading("Tampilan & Warna Widget (Solid / Liquid Glass)"))
+        ws_row = QHBoxLayout()
+        ws_row.setSpacing(8)
+        for mkey, mtitle, msub in (
+            ("glass", "Liquid Glass", "Kaca transparan dengan kilau halus"),
+            ("solid", "Warna Solid", "Permukaan padat tegas tanpa tembus latar"),
+        ):
+            wb = QPushButton(f"{mtitle}\n{msub}")
+            wb.setCursor(Qt.PointingHandCursor)
+            wb.setFixedHeight(48)
+            wb.clicked.connect(lambda checked=False, m=mkey: self._pick_component_style("widget", m))
+            self._widget_page_style_btns[mkey] = wb
+            ws_row.addWidget(wb, 1)
+        col.addLayout(ws_row)
+
+        wc_grid = QGridLayout()
+        wc_grid.setSpacing(6)
+        for idx, (lbl, hx) in enumerate(theme.SURFACE_SWATCHES):
+            cb = QPushButton(f" {lbl}")
+            cb.setCursor(Qt.PointingHandCursor)
+            cb.setFixedHeight(32)
+            cb.setIconSize(QSize(11, 11))
+            cb.clicked.connect(lambda checked=False, c=hx: self._pick_component_color("widget", c))
+            self._widget_page_color_btns.append((cb, hx))
+            wc_grid.addWidget(cb, idx // 3, idx % 3)
+        col.addLayout(wc_grid)
+
+        wf_row = QHBoxLayout()
+        wf_row.setSpacing(8)
+        self._widget_page_swatch = QLabel("")
+        self._widget_page_swatch.setFixedSize(26, 26)
+        self._widget_page_hex = QLabel("")
+        self._widget_page_hex.setFixedWidth(84)
+        self._widget_page_hex.setAlignment(Qt.AlignCenter)
+        self._widget_page_hex.setStyleSheet(
+            f"background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,18); border-radius: 6px; "
+            f"padding: 4px 6px; color: {theme.t('text_primary')}; font-family: '{theme.FONT_MONO}'; font-size: 10px;"
+        )
+        wpick = QPushButton("Pilih Warna Kustom...")
+        wpick.setCursor(Qt.PointingHandCursor)
+        wpick.setStyleSheet(self._btn_css())
+        wpick.clicked.connect(lambda: self._browse_component_color("widget"))
+        wrst = QPushButton("Reset Default")
+        wrst.setCursor(Qt.PointingHandCursor)
+        wrst.setStyleSheet(self._btn_css())
+        wrst.clicked.connect(lambda: self._pick_component_color("widget", ""))
+        wf_row.addWidget(self._widget_page_swatch)
+        wf_row.addWidget(self._widget_page_hex)
+        wf_row.addWidget(wpick, 1)
+        wf_row.addWidget(wrst)
+        col.addLayout(wf_row)
+
+        col.addWidget(self._make_hairline())
         col.addWidget(self._make_section_heading("Mode Tata Letak Widget"))
         wm_row = QHBoxLayout()
         wm_row.setSpacing(8)
@@ -1616,6 +1941,13 @@ class VesperSettingsDialog(QDialog):
             surf = str(self._settings.get("island_surface_style") or "solid")
             self._island_surface_style = surf if surf in ("solid", "glass") else "solid"
             self._island_bg_color = str(self._settings.get("island_bg_color") or "")
+            wsurf = str(self._settings.get("widget_surface_style") or "glass")
+            self._widget_surface_style = wsurf if wsurf in ("solid", "glass") else "glass"
+            self._widget_bg_color = str(self._settings.get("widget_bg_color") or "")
+            self._widget_tile_styles = copy.deepcopy(self._settings.get("widget_tile_styles") or {})
+            dsurf = str(self._settings.get("dock_surface_style") or "glass")
+            self._dock_surface_style = dsurf if dsurf in ("solid", "glass") else "glass"
+            self._dock_bg_color = str(self._settings.get("dock_bg_color") or "")
             self._widget_mode = str(self._settings.get("widget_layout_mode") or "snap")
             icon_k = str(self._settings.get("todo_default_icon") or "task")
             self._todo_default_icon = icon_k if icon_k in theme.TODO_ICON_KEYS else "task"
@@ -1691,17 +2023,312 @@ class VesperSettingsDialog(QDialog):
         self._refresh_browser_btns()
         self._refresh_dock_style_btns()
         self._refresh_island_appearance_controls()
+        self._refresh_studio_controls()
         self._refresh_widget_mode_btns()
         self._refresh_todo_controls()
+
+    def _get_component_state(self, role_key: str):
+        if role_key == "widget":
+            return self._widget_surface_style, self._widget_bg_color
+        if role_key == "dock":
+            return self._dock_surface_style, self._dock_bg_color
+        return self._island_surface_style, self._island_bg_color
+
+    def _pick_component_style(self, role_key: str, mode: str):
+        clean = "solid" if mode == "solid" else "glass"
+        if role_key == "widget":
+            self._widget_surface_style = clean
+        elif role_key == "dock":
+            self._dock_surface_style = clean
+        else:
+            self._island_surface_style = clean
+        self._refresh_island_appearance_controls()
+        self._refresh_studio_controls()
+        self._schedule_live_preview(immediate=True)
+
+    def _pick_component_color(self, role_key: str, hex_code: str):
+        clean = (hex_code or "").strip().upper()
+        if role_key == "widget":
+            self._widget_bg_color = clean
+        elif role_key == "dock":
+            self._dock_bg_color = clean
+        else:
+            self._island_bg_color = clean
+        self._refresh_island_appearance_controls()
+        self._refresh_studio_controls()
+        self._schedule_live_preview(immediate=True)
+
+    def _browse_component_color(self, role_key: str):
+        _st, cur = self._get_component_state(role_key)
+        titles = {
+            "widget": "Pilih Warna Latar Glass Widgets",
+            "dock": "Pilih Warna Latar Floating Dock",
+            "island": "Pilih Warna Latar Dynamic Island",
+        }
+        color = QColorDialog.getColor(QColor(cur or "#0F172A"), self, titles.get(role_key, "Pilih Warna"))
+        if color.isValid():
+            self._pick_component_color(role_key, color.name().upper())
+
+    def _apply_full_theme_pack(self, pack_key: str):
+        pack = theme.FULL_THEME_PACKS.get(pack_key)
+        if not pack:
+            return
+        self._selected_preset = pack["theme_preset"]
+        self._custom_accent = pack["custom_accent"]
+        self._widget_bg_color = pack["widget_bg_color"]
+        self._widget_surface_style = pack["widget_surface_style"]
+        self._widget_tile_styles = {}
+        self._dock_bg_color = pack["dock_bg_color"]
+        self._dock_surface_style = pack["dock_surface_style"]
+        self._island_bg_color = pack["island_bg_color"]
+        self._island_surface_style = pack["island_surface_style"]
+        if "glass_opacity" in pack:
+            self._opacity_slider.setValue(int(pack["glass_opacity"]))
+        self._refresh_accent_preview()
+        self._schedule_live_preview(immediate=True)
+
+    def _select_tile_for_studio(self, tile_key: str):
+        self._selected_tile_key = tile_key
+        self._refresh_studio_controls()
+
+    def _pick_tile_style(self, mode: str):
+        tk = self._selected_tile_key
+        spec = dict(self._widget_tile_styles.get(tk) or {})
+        spec["style"] = mode if mode in ("solid", "glass") else ""
+        if spec.get("style") or spec.get("color"):
+            self._widget_tile_styles[tk] = spec
+        else:
+            self._widget_tile_styles.pop(tk, None)
+        self._refresh_studio_controls()
+        self._schedule_live_preview(immediate=True)
+
+    def _pick_tile_color(self, hex_code: str):
+        tk = self._selected_tile_key
+        spec = dict(self._widget_tile_styles.get(tk) or {})
+        spec["color"] = (hex_code or "").strip().upper()
+        if spec.get("style") or spec.get("color"):
+            self._widget_tile_styles[tk] = spec
+        else:
+            self._widget_tile_styles.pop(tk, None)
+        self._refresh_studio_controls()
+        self._schedule_live_preview(immediate=True)
+
+    def _browse_tile_color(self):
+        tk = self._selected_tile_key
+        spec = self._widget_tile_styles.get(tk) or {}
+        cur = spec.get("color") or self._widget_bg_color or "#0F172A"
+        color = QColorDialog.getColor(QColor(cur), self, f"Pilih Warna Khusus Widget ({tk})")
+        if color.isValid():
+            self._pick_tile_color(color.name().upper())
+
+    def _reset_selected_tile_style(self):
+        self._widget_tile_styles.pop(self._selected_tile_key, None)
+        self._refresh_studio_controls()
+        self._schedule_live_preview(immediate=True)
+
+    def _sync_all_from_island(self):
+        self._widget_bg_color = self._island_bg_color
+        self._widget_surface_style = self._island_surface_style
+        self._widget_tile_styles = {}
+        self._dock_bg_color = self._island_bg_color
+        self._dock_surface_style = self._island_surface_style
+        self._refresh_studio_controls()
+        self._schedule_live_preview(immediate=True)
+
+    def _sync_all_from_widget(self):
+        self._dock_bg_color = self._widget_bg_color
+        self._dock_surface_style = self._widget_surface_style
+        self._island_bg_color = self._widget_bg_color
+        self._island_surface_style = self._widget_surface_style
+        self._refresh_island_appearance_controls()
+        self._refresh_studio_controls()
+        self._schedule_live_preview(immediate=True)
+
+    def _reset_all_surface_colors(self):
+        self._custom_accent = ""
+        self._widget_bg_color = ""
+        self._widget_surface_style = "glass"
+        self._widget_tile_styles = {}
+        self._dock_bg_color = ""
+        self._dock_surface_style = "glass"
+        self._island_bg_color = ""
+        self._island_surface_style = "solid"
+        self._opacity_slider.setValue(196)
+        self._refresh_accent_preview()
+        self._schedule_live_preview(immediate=True)
+
+    def _make_dual_swatch_icon(self, surface_hex: str, accent_hex: str) -> QIcon:
+        pix = QPixmap(24, 24)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        surf_col = QColor(surface_hex) if surface_hex else QColor(14, 18, 22)
+        p.setPen(QPen(QColor(255, 255, 255, 130), 1.2))
+        p.setBrush(surf_col)
+        p.drawRoundedRect(QRectF(1.5, 1.5, 21, 21), 6, 6)
+        p.setPen(QPen(QColor(255, 255, 255, 190), 1.0))
+        p.setBrush(QColor(accent_hex))
+        p.drawEllipse(12, 12, 9, 9)
+        p.end()
+        return QIcon(pix)
+
+    def _refresh_studio_controls(self):
+        acc = self._preview_accent()
+        c = QColor(acc)
+
+        if hasattr(self, "_studio_acc_swatch"):
+            self._studio_acc_swatch.setStyleSheet(f"background: {acc}; border: 1px solid rgba(255,255,255,105); border-radius: 7px;")
+            self._studio_acc_hex.setText(f"{acc.upper()} ({'Kustom' if self._custom_accent else theme.THEME_PRESETS[self._selected_preset]['label']})")
+
+        for pkey, btn in self._studio_pack_btns.items():
+            pack = theme.FULL_THEME_PACKS[pkey]
+            p_acc = pack["custom_accent"] or theme.THEME_PRESETS[pack["theme_preset"]]["accent"]
+            matched = (
+                self._widget_bg_color.upper() == pack["widget_bg_color"].upper()
+                and self._widget_surface_style == pack["widget_surface_style"]
+                and self._dock_bg_color.upper() == pack["dock_bg_color"].upper()
+                and self._dock_surface_style == pack["dock_surface_style"]
+                and self._island_bg_color.upper() == pack["island_bg_color"].upper()
+                and self._island_surface_style == pack["island_surface_style"]
+                and self._custom_accent.upper() == pack["custom_accent"].upper()
+            )
+            btn.setIcon(self._make_dual_swatch_icon(pack["widget_bg_color"], p_acc))
+            bg_css = f"rgba({c.red()}, {c.green()}, {c.blue()}, 28)" if matched else "rgba(255, 255, 255, 8)"
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {bg_css}; color: {'#F5F7F9' if matched else theme.t('text_primary')}; "
+                f"border: {'1.5px' if matched else '1px'} solid {acc if matched else 'rgba(255,255,255,22)'}; "
+                f"border-radius: 10px; text-align: left; padding: 4px 10px; font-size: 11px; font-weight: {'700' if matched else '500'}; }} "
+                f"QPushButton:hover {{ border-color: {acc}; background-color: rgba(255,255,255,15); }}"
+            )
+
+        for role_key, ctrl in self._studio_comp_controls.items():
+            cur_style, cur_hex = self._get_component_state(role_key)
+            cur_up = cur_hex.upper()
+            for m_key, mb in ctrl["mode_btns"].items():
+                active = (cur_style == m_key)
+                bg_css = f"rgba({c.red()}, {c.green()}, {c.blue()}, 32)" if active else "rgba(255, 255, 255, 9)"
+                mb.setStyleSheet(
+                    f"QPushButton {{ background-color: {bg_css}; color: {'#F5F7F9' if active else theme.t('text_secondary')}; "
+                    f"border: {'1.5px' if active else '1px'} solid {acc if active else 'rgba(255,255,255,22)'}; "
+                    f"border-radius: 7px; font-size: 10.5px; font-weight: {'700' if active else '500'}; }} "
+                    f"QPushButton:hover {{ border-color: {acc}; color: #F5F7F9; }}"
+                )
+            for sb, hx in ctrl["sw_btns"]:
+                active = (cur_up == hx.upper())
+                dot = QColor(hx) if hx else QColor(*theme.THEME_PRESETS[self._selected_preset]["surface_rgb"])
+                pix = QPixmap(10, 10)
+                pix.fill(Qt.transparent)
+                dp = QPainter(pix)
+                dp.setRenderHint(QPainter.Antialiasing, True)
+                dp.setPen(QPen(QColor(255, 255, 255, 130), 1.0))
+                dp.setBrush(dot)
+                dp.drawEllipse(1, 1, 8, 8)
+                dp.end()
+                sb.setIcon(QIcon(pix))
+                sb.setStyleSheet(
+                    f"QPushButton {{ background-color: {'rgba(' + str(c.red()) + ',' + str(c.green()) + ',' + str(c.blue()) + ',26)' if active else 'rgba(255,255,255,9)'}; "
+                    f"color: {'#F5F7F9' if active else theme.t('text_secondary')}; "
+                    f"border: {'1.5px' if active else '1px'} solid {acc if active else 'rgba(255,255,255,20)'}; "
+                    f"border-radius: 8px; text-align: left; padding-left: 8px; font-size: 10.5px; font-weight: {'700' if active else '500'}; }} "
+                    f"QPushButton:hover {{ border-color: {acc}; color: #F5F7F9; }}"
+                )
+            preview_col = QColor(cur_hex) if cur_hex else QColor(*theme.THEME_PRESETS[self._selected_preset]["surface_rgb"])
+            ctrl["swatch_box"].setStyleSheet(f"background: {preview_col.name()}; border: 1px solid rgba(255,255,255,115); border-radius: 6px;")
+            mode_txt = "Solid" if cur_style == "solid" else "Liquid Glass"
+            ctrl["hex_lbl"].setText(f"{cur_up if cur_up else 'Default Gelap'}  -  {mode_txt}")
+
+        for mkey, wb in self._widget_page_style_btns.items():
+            active = (self._widget_surface_style == mkey)
+            bg_css = f"rgba({c.red()}, {c.green()}, {c.blue()}, 28)" if active else "rgba(255, 255, 255, 9)"
+            wb.setStyleSheet(
+                f"QPushButton {{ background-color: {bg_css}; color: {'#F5F7F9' if active else theme.t('text_secondary')}; "
+                f"border: {'1.5px' if active else '1px'} solid {acc if active else 'rgba(255,255,255,22)'}; "
+                f"border-radius: 10px; padding: 6px 8px; font-size: 11px; font-weight: {'700' if active else '500'}; }} "
+                f"QPushButton:hover {{ border-color: {acc}; color: #F5F7F9; }}"
+            )
+        w_up = self._widget_bg_color.upper()
+        for cb, hx in self._widget_page_color_btns:
+            active = (w_up == hx.upper())
+            dot = QColor(hx) if hx else QColor(*theme.THEME_PRESETS[self._selected_preset]["surface_rgb"])
+            pix = QPixmap(10, 10)
+            pix.fill(Qt.transparent)
+            dp = QPainter(pix)
+            dp.setRenderHint(QPainter.Antialiasing, True)
+            dp.setPen(QPen(QColor(255, 255, 255, 130), 1.0))
+            dp.setBrush(dot)
+            dp.drawEllipse(1, 1, 8, 8)
+            dp.end()
+            cb.setIcon(QIcon(pix))
+            cb.setStyleSheet(
+                f"QPushButton {{ background-color: {'rgba(' + str(c.red()) + ',' + str(c.green()) + ',' + str(c.blue()) + ',26)' if active else 'rgba(255,255,255,9)'}; "
+                f"color: {'#F5F7F9' if active else theme.t('text_secondary')}; "
+                f"border: {'1.5px' if active else '1px'} solid {acc if active else 'rgba(255,255,255,20)'}; "
+                f"border-radius: 8px; text-align: left; padding-left: 8px; font-size: 10.5px; font-weight: {'700' if active else '500'}; }} "
+                f"QPushButton:hover {{ border-color: {acc}; color: #F5F7F9; }}"
+            )
+        if hasattr(self, "_widget_page_swatch"):
+            wcol = QColor(self._widget_bg_color) if self._widget_bg_color else QColor(*theme.THEME_PRESETS[self._selected_preset]["surface_rgb"])
+            self._widget_page_swatch.setStyleSheet(f"background: {wcol.name()}; border: 1px solid rgba(255,255,255,110); border-radius: 7px;")
+            self._widget_page_hex.setText(w_up if w_up else "DEFAULT")
+
+        sel_tk = self._selected_tile_key
+        for tk, tb in self._tile_selector_btns.items():
+            active = (tk == sel_tk)
+            has_custom = bool(self._widget_tile_styles.get(tk))
+            bg_css = f"rgba({c.red()}, {c.green()}, {c.blue()}, 34)" if active else ("rgba(255,255,255,14)" if has_custom else "rgba(255,255,255,7)")
+            tb.setStyleSheet(
+                f"QPushButton {{ background-color: {bg_css}; color: {'#F5F7F9' if (active or has_custom) else theme.t('text_secondary')}; "
+                f"border: {'1.5px' if active else '1px'} solid {acc if active else ('rgba(255,255,255,48)' if has_custom else 'rgba(255,255,255,18)')}; "
+                f"border-radius: 8px; font-size: 10.5px; font-weight: {'700' if active else '500'}; }} "
+                f"QPushButton:hover {{ border-color: {acc}; color: #F5F7F9; }}"
+            )
+        cur_spec = self._widget_tile_styles.get(sel_tk) or {}
+        cur_t_style = str(cur_spec.get("style") or "")
+        cur_t_hex = str(cur_spec.get("color") or "").upper()
+        for m_key, mb in self._tile_style_btns.items():
+            active = (cur_t_style == m_key)
+            bg_css = f"rgba({c.red()}, {c.green()}, {c.blue()}, 30)" if active else "rgba(255,255,255,9)"
+            mb.setStyleSheet(
+                f"QPushButton {{ background-color: {bg_css}; color: {'#F5F7F9' if active else theme.t('text_secondary')}; "
+                f"border: {'1.5px' if active else '1px'} solid {acc if active else 'rgba(255,255,255,20)'}; "
+                f"border-radius: 8px; font-size: 10.5px; font-weight: {'700' if active else '500'}; }} "
+                f"QPushButton:hover {{ border-color: {acc}; color: #F5F7F9; }}"
+            )
+        for sb, hx in self._tile_color_btns:
+            active = (cur_t_hex == hx.upper())
+            dot = QColor(hx) if hx else QColor(*theme.THEME_PRESETS[self._selected_preset]["surface_rgb"])
+            pix = QPixmap(10, 10)
+            pix.fill(Qt.transparent)
+            dp = QPainter(pix)
+            dp.setRenderHint(QPainter.Antialiasing, True)
+            dp.setPen(QPen(QColor(255, 255, 255, 130), 1.0))
+            dp.setBrush(dot)
+            dp.drawEllipse(1, 1, 8, 8)
+            dp.end()
+            sb.setIcon(QIcon(pix))
+            sb.setStyleSheet(
+                f"QPushButton {{ background-color: {'rgba(' + str(c.red()) + ',' + str(c.green()) + ',' + str(c.blue()) + ',26)' if active else 'rgba(255,255,255,9)'}; "
+                f"color: {'#F5F7F9' if active else theme.t('text_secondary')}; "
+                f"border: {'1.5px' if active else '1px'} solid {acc if active else 'rgba(255,255,255,20)'}; "
+                f"border-radius: 8px; text-align: left; padding-left: 8px; font-size: 10.5px; font-weight: {'700' if active else '500'}; }} "
+                f"QPushButton:hover {{ border-color: {acc}; color: #F5F7F9; }}"
+            )
+        if hasattr(self, "_tile_swatch_box"):
+            tcol = QColor(cur_t_hex) if cur_t_hex else (QColor(self._widget_bg_color) if self._widget_bg_color else QColor(*theme.THEME_PRESETS[self._selected_preset]["surface_rgb"]))
+            self._tile_swatch_box.setStyleSheet(f"background: {tcol.name()}; border: 1px solid rgba(255,255,255,115); border-radius: 6px;")
+            st_lbl = "Solid" if cur_t_style == "solid" else ("Liquid Glass" if cur_t_style == "glass" else "Ikuti Global")
+            self._tile_status_lbl.setText(f"{cur_t_hex if cur_t_hex else 'Ikuti Global'}  -  {st_lbl}")
 
     def _pick_island_surface(self, mode: str):
         self._island_surface_style = "glass" if mode == "glass" else "solid"
         self._refresh_island_appearance_controls()
+        self._refresh_studio_controls()
         self._schedule_live_preview(immediate=True)
 
     def _pick_island_color(self, hex_code: str):
         self._island_bg_color = (hex_code or "").strip().upper()
         self._refresh_island_appearance_controls()
+        self._refresh_studio_controls()
         self._schedule_live_preview(immediate=True)
 
     def _browse_island_color(self):
@@ -1936,6 +2563,11 @@ class VesperSettingsDialog(QDialog):
         self._settings["dock_style"] = self._dock_style
         self._settings["island_surface_style"] = self._island_surface_style
         self._settings["island_bg_color"] = self._island_bg_color
+        self._settings["widget_surface_style"] = self._widget_surface_style
+        self._settings["widget_bg_color"] = self._widget_bg_color
+        self._settings["widget_tile_styles"] = copy.deepcopy(self._widget_tile_styles)
+        self._settings["dock_surface_style"] = self._dock_surface_style
+        self._settings["dock_bg_color"] = self._dock_bg_color
         self._settings["widget_layout_mode"] = self._widget_mode
         self._settings["glass_opacity"] = int(self._opacity_slider.value())
         self._settings["glass_radius"] = int(self._radius_slider.value())

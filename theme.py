@@ -85,6 +85,122 @@ THEME_PRESETS = {
     },
 }
 
+FULL_THEME_PACKS = {
+    "frost_ice": {
+        "label": "Frost Ice",
+        "subtitle": "Putih Kaca",
+        "theme_preset": "monochrome_silver",
+        "custom_accent": "#0284C7",
+        "widget_bg_color": "#F1F5F9",
+        "widget_surface_style": "glass",
+        "dock_bg_color": "#F1F5F9",
+        "dock_surface_style": "glass",
+        "island_bg_color": "#F1F5F9",
+        "island_surface_style": "glass",
+        "glass_opacity": 182,
+    },
+    "pure_snow": {
+        "label": "Pure Snow",
+        "subtitle": "Putih Solid",
+        "theme_preset": "monochrome_silver",
+        "custom_accent": "#4F46E5",
+        "widget_bg_color": "#FFFFFF",
+        "widget_surface_style": "solid",
+        "dock_bg_color": "#FFFFFF",
+        "dock_surface_style": "solid",
+        "island_bg_color": "#FFFFFF",
+        "island_surface_style": "solid",
+        "glass_opacity": 244,
+    },
+    "obsidian_glass": {
+        "label": "Obsidian Glass",
+        "subtitle": "Gelap Default",
+        "theme_preset": "acid_mint",
+        "custom_accent": "",
+        "widget_bg_color": "",
+        "widget_surface_style": "glass",
+        "dock_bg_color": "",
+        "dock_surface_style": "glass",
+        "island_bg_color": "",
+        "island_surface_style": "glass",
+        "glass_opacity": 196,
+    },
+    "midnight_navy": {
+        "label": "Midnight Navy",
+        "subtitle": "Biru Malam",
+        "theme_preset": "acid_mint",
+        "custom_accent": "#38BDF8",
+        "widget_bg_color": "#0F1B2E",
+        "widget_surface_style": "glass",
+        "dock_bg_color": "#0F1B2E",
+        "dock_surface_style": "glass",
+        "island_bg_color": "#0F1B2E",
+        "island_surface_style": "glass",
+        "glass_opacity": 208,
+    },
+    "deep_violet": {
+        "label": "Deep Violet",
+        "subtitle": "Ungu Gelap",
+        "theme_preset": "crimson_carbon",
+        "custom_accent": "#A78BFA",
+        "widget_bg_color": "#1B122C",
+        "widget_surface_style": "glass",
+        "dock_bg_color": "#1B122C",
+        "dock_surface_style": "glass",
+        "island_bg_color": "#1B122C",
+        "island_surface_style": "glass",
+        "glass_opacity": 208,
+    },
+    "warm_sand": {
+        "label": "Warm Sand",
+        "subtitle": "Krem Hangat",
+        "theme_preset": "copper_amber",
+        "custom_accent": "#D97706",
+        "widget_bg_color": "#F5EFE6",
+        "widget_surface_style": "glass",
+        "dock_bg_color": "#F5EFE6",
+        "dock_surface_style": "glass",
+        "island_bg_color": "#F5EFE6",
+        "island_surface_style": "glass",
+        "glass_opacity": 222,
+    },
+    "forest_slate": {
+        "label": "Forest Slate",
+        "subtitle": "Hijau Gelap",
+        "theme_preset": "emerald_noir",
+        "custom_accent": "#10B981",
+        "widget_bg_color": "#0C1D18",
+        "widget_surface_style": "glass",
+        "dock_bg_color": "#0C1D18",
+        "dock_surface_style": "glass",
+        "island_bg_color": "#0C1D18",
+        "island_surface_style": "glass",
+        "glass_opacity": 208,
+    },
+    "rose_quartz": {
+        "label": "Rose Quartz",
+        "subtitle": "Merah Muda",
+        "theme_preset": "crimson_carbon",
+        "custom_accent": "#E11D48",
+        "widget_bg_color": "#FDF2F8",
+        "widget_surface_style": "glass",
+        "dock_bg_color": "#FDF2F8",
+        "dock_surface_style": "glass",
+        "island_bg_color": "#FDF2F8",
+        "island_surface_style": "glass",
+        "glass_opacity": 220,
+    },
+}
+
+SURFACE_SWATCHES = (
+    ("Default", ""),
+    ("Frost", "#F1F5F9"),
+    ("Putih", "#FFFFFF"),
+    ("Navy", "#0F1B2E"),
+    ("Violet", "#1B122C"),
+    ("Krem", "#F5EFE6"),
+)
+
 _ACTIVE_THEME = {
     "preset": "acid_mint",
     "accent": "#10F2A0",
@@ -101,6 +217,7 @@ _ACTIVE_THEME = {
     "warn": "#F59E0B",
     "danger": "#F43F5E",
     "ok": "#10F2A0",
+    "roles": {},
 }
 
 
@@ -135,6 +252,60 @@ def _lighten_hex(hex_color: str, factor: int = 132) -> str:
     return QColor(hex_color).lighter(factor).name()
 
 
+def _build_role_tokens(rgb: tuple, solid: bool, accent_hex: str) -> dict:
+    r, g, b = rgb
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    is_light = lum > 158.0
+    acc_col = QColor(accent_hex)
+    acc_lum = 0.299 * acc_col.red() + 0.587 * acc_col.green() + 0.114 * acc_col.blue()
+    if is_light:
+        accent_text = acc_col.darker(175).name() if acc_lum > 150.0 else acc_col.darker(118).name()
+        return {
+            "rgb": rgb,
+            "solid": solid,
+            "is_light": True,
+            "text_primary": "#0F172A",
+            "text_secondary": "#334155",
+            "text_muted": "#64748B",
+            "accent_text": accent_text,
+            "chip_bg": "rgba(15, 23, 42, 16)",
+            "chip_hover": "rgba(15, 23, 42, 30)",
+            "chip_border": "rgba(15, 23, 42, 38)",
+            "track_rgba": (15, 23, 42, 34),
+            "divider_rgba": (15, 23, 42, 36),
+            "dial_fill_rgba": (15, 23, 42, 14),
+            "dial_rim_rgba": (15, 23, 42, 56),
+            "dial_tick_hi_rgba": (15, 23, 42, 185),
+            "dial_tick_lo_rgba": (15, 23, 42, 82),
+        }
+    return {
+        "rgb": rgb,
+        "solid": solid,
+        "is_light": False,
+        "text_primary": "#F4F6F8",
+        "text_secondary": "#9CA8B3",
+        "text_muted": "#64707C",
+        "accent_text": accent_hex,
+        "chip_bg": "rgba(255, 255, 255, 14)",
+        "chip_hover": "rgba(255, 255, 255, 28)",
+        "chip_border": "rgba(255, 255, 255, 26)",
+        "track_rgba": (255, 255, 255, 34),
+        "divider_rgba": (255, 255, 255, 38),
+        "dial_fill_rgba": (255, 255, 255, 10),
+        "dial_rim_rgba": (255, 255, 255, 42),
+        "dial_tick_hi_rgba": (255, 255, 255, 175),
+        "dial_tick_lo_rgba": (255, 255, 255, 72),
+    }
+
+
+def _hex_to_rgb_or(hex_str: str, fallback_rgb: tuple) -> tuple:
+    valid = validate_hex_color(hex_str or "")
+    if not valid:
+        return fallback_rgb
+    c = QColor(valid)
+    return (c.red(), c.green(), c.blue())
+
+
 def apply_theme_from_settings(settings: dict):
     preset_key = settings.get("theme_preset", "acid_mint")
     preset = THEME_PRESETS.get(preset_key, THEME_PRESETS["acid_mint"])
@@ -154,6 +325,46 @@ def apply_theme_from_settings(settings: dict):
     _ACTIVE_THEME["warn"] = preset["warn"]
     _ACTIVE_THEME["danger"] = preset["danger"]
     _ACTIVE_THEME["ok"] = preset["ok"]
+
+    w_rgb = _hex_to_rgb_or(settings.get("widget_bg_color", ""), preset["surface_rgb"])
+    w_solid = (str(settings.get("widget_surface_style") or "glass") == "solid")
+    d_rgb = _hex_to_rgb_or(settings.get("dock_bg_color", ""), preset["surface_rgb"])
+    d_solid = (str(settings.get("dock_surface_style") or "glass") == "solid")
+
+    roles = {
+        "default": _build_role_tokens(preset["surface_rgb"], False, accent),
+        "widget": _build_role_tokens(w_rgb, w_solid, accent),
+        "dock": _build_role_tokens(d_rgb, d_solid, accent),
+    }
+    tile_styles = settings.get("widget_tile_styles") or {}
+    if isinstance(tile_styles, dict):
+        for tk, spec in tile_styles.items():
+            if not isinstance(spec, dict):
+                continue
+            t_style = str(spec.get("style") or "").strip().lower()
+            t_col = validate_hex_color(str(spec.get("color") or ""))
+            if not t_style and not t_col:
+                continue
+            t_rgb = _hex_to_rgb_or(t_col, w_rgb) if t_col else w_rgb
+            t_solid = w_solid if t_style not in ("solid", "glass") else (t_style == "solid")
+            roles[f"widget:{tk}"] = _build_role_tokens(t_rgb, t_solid, accent)
+    _ACTIVE_THEME["roles"] = roles
+
+
+def role_surface(role: str = "widget") -> dict:
+    roles = _ACTIVE_THEME.get("roles") or {}
+    if role in roles:
+        return roles[role]
+    if role.startswith("widget:") and "widget" in roles:
+        return roles["widget"]
+    return _build_role_tokens(_ACTIVE_THEME["surface_rgb"], False, _ACTIVE_THEME["accent"])
+
+
+def role_t(role: str, key: str):
+    info = role_surface(role)
+    if key in info:
+        return info[key]
+    return _ACTIVE_THEME[key]
 
 
 def t(key: str):
@@ -178,10 +389,11 @@ def card_rgba(alpha_offset: int = -12) -> str:
 
 
 class LiquidGlassFrame(QFrame):
-    def __init__(self, parent=None, radius_override: int = None, alpha_offset: int = 0):
+    def __init__(self, parent=None, radius_override: int = None, alpha_offset: int = 0, surface_role: str = "widget"):
         super().__init__(parent)
         self._radius_override = radius_override
         self._alpha_offset = alpha_offset
+        self._surface_role = surface_role
         self._highlighted = False
         self._flush_bottom = False
         self._transparent_mode = False
@@ -210,8 +422,13 @@ class LiquidGlassFrame(QFrame):
             return
         rad = 0.0 if self._flush_bottom else float(self._radius_override if self._radius_override is not None else _ACTIVE_THEME["glass_radius"])
         rad = min(rad, h / 2.0, w / 2.0)
-        r, g, b = _ACTIVE_THEME["surface_rgb"]
-        base_a = max(118, min(248, _ACTIVE_THEME["glass_alpha"] + self._alpha_offset))
+
+        info = role_surface(self._surface_role)
+        r, g, b = info["rgb"]
+        is_solid = bool(info["solid"])
+        is_light = bool(info["is_light"])
+        glass_base = max(92, min(215, _ACTIVE_THEME["glass_alpha"] - 22 + self._alpha_offset))
+        base_a = 253 if is_solid else glass_base
         acc = QColor(_ACTIVE_THEME["accent"])
 
         p = QPainter(self)
@@ -222,22 +439,35 @@ class LiquidGlassFrame(QFrame):
         path.addRoundedRect(rect, rad, rad)
 
         bg = QLinearGradient(0, 0, 0, h)
-        bg.setColorAt(0.0, QColor(min(255, r + 16), min(255, g + 18), min(255, b + 20), min(252, base_a + 12)))
-        bg.setColorAt(0.45, QColor(r, g, b, base_a))
-        bg.setColorAt(1.0, QColor(max(0, r - 4), max(0, g - 4), max(0, b - 4), min(252, base_a + 18)))
+        if is_solid:
+            if is_light:
+                bg.setColorAt(0.0, QColor(min(255, r + 6), min(255, g + 6), min(255, b + 6), 255))
+                bg.setColorAt(1.0, QColor(max(0, r - 8), max(0, g - 6), max(0, b - 4), 255))
+            else:
+                bg.setColorAt(0.0, QColor(min(255, r + 8), min(255, g + 8), min(255, b + 8), 253))
+                bg.setColorAt(1.0, QColor(max(0, r - 4), max(0, g - 4), max(0, b - 4), 255))
+        elif is_light:
+            bg.setColorAt(0.0, QColor(min(255, r + 10), min(255, g + 10), min(255, b + 10), min(225, base_a + 14)))
+            bg.setColorAt(0.5, QColor(r, g, b, base_a))
+            bg.setColorAt(1.0, QColor(max(0, r - 10), max(0, g - 8), max(0, b - 6), min(230, base_a + 18)))
+        else:
+            bg.setColorAt(0.0, QColor(min(255, r + 16), min(255, g + 18), min(255, b + 20), min(225, base_a + 14)))
+            bg.setColorAt(0.45, QColor(r, g, b, base_a))
+            bg.setColorAt(1.0, QColor(max(0, r - 4), max(0, g - 4), max(0, b - 4), min(230, base_a + 20)))
         p.fillPath(path, bg)
 
-        if _ACTIVE_THEME.get("glass_sheen", True):
+        if not is_solid and _ACTIVE_THEME.get("glass_sheen", True):
             p.save()
             p.setClipPath(path)
             sheen = QLinearGradient(0, 0, 0, h * 0.48)
-            sheen.setColorAt(0.0, QColor(255, 255, 255, 42 if not self._highlighted else 58))
-            sheen.setColorAt(0.42, QColor(255, 255, 255, 11))
+            sheen_top_a = 104 if is_light else (52 if not self._highlighted else 68)
+            sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_top_a))
+            sheen.setColorAt(0.42, QColor(255, 255, 255, 28 if is_light else 14))
             sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(QRectF(0, 0, w, h * 0.48), sheen)
 
             accent_glow = QRadialGradient(QPointF(w * 0.5, 0.0), max(w * 0.45, 70.0))
-            accent_glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 46 if self._highlighted else 20))
+            accent_glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 38 if is_light else (46 if self._highlighted else 24)))
             accent_glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
             p.fillRect(QRectF(0, 0, w, h), accent_glow)
             p.restore()
@@ -246,12 +476,25 @@ class LiquidGlassFrame(QFrame):
         if self._highlighted:
             rim.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 230))
             rim.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 115))
+        elif is_solid:
+            if is_light:
+                rim.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 140))
+                rim.setColorAt(0.5, QColor(15, 23, 42, 62))
+                rim.setColorAt(1.0, QColor(15, 23, 42, 84))
+            else:
+                rim.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 165))
+                rim.setColorAt(0.5, QColor(255, 255, 255, 48))
+                rim.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 95))
+        elif is_light:
+            rim.setColorAt(0.0, QColor(255, 255, 255, 235))
+            rim.setColorAt(0.35, QColor(15, 23, 42, 48))
+            rim.setColorAt(1.0, QColor(15, 23, 42, 66))
         else:
-            rim.setColorAt(0.0, QColor(255, 255, 255, 108 if _ACTIVE_THEME.get("glass_sheen", True) else 56))
-            rim.setColorAt(0.35, QColor(255, 255, 255, 36))
-            rim.setColorAt(1.0, QColor(255, 255, 255, 22))
+            rim.setColorAt(0.0, QColor(255, 255, 255, 118 if _ACTIVE_THEME.get("glass_sheen", True) else 56))
+            rim.setColorAt(0.35, QColor(255, 255, 255, 40))
+            rim.setColorAt(1.0, QColor(255, 255, 255, 24))
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(rim, 1.15))
+        p.setPen(QPen(rim, 1.4 if is_solid else 1.15))
         p.drawPath(path)
         p.end()
 

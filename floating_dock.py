@@ -630,12 +630,16 @@ class TelemetryPill(QFrame):
         self.apply_theme()
 
     def apply_theme(self):
+        cbg = theme.role_t("dock", "chip_bg")
+        cbdr = theme.role_t("dock", "chip_border")
+        tp = theme.role_t("dock", "text_primary")
+        ts = theme.role_t("dock", "text_secondary")
         self.setStyleSheet(
-            f"QFrame {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,24); border-radius: 9px; }} "
+            f"QFrame {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px; }} "
             f"QFrame:hover {{ background: {theme.accent_rgba(28)}; border-color: {theme.accent_rgba(135)}; }}"
         )
-        self._lbl.setStyleSheet(f"border: none; background: transparent; color: {theme.t('text_secondary')}; font-family: '{theme.FONT_UI}'; font-size: 8.5px; font-weight: 700;")
-        self._val.setStyleSheet(f"border: none; background: transparent; color: {theme.t('text_primary')}; font-family: '{theme.FONT_MONO}'; font-size: 10px; font-weight: 700;")
+        self._lbl.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_UI}'; font-size: 8.5px; font-weight: 700;")
+        self._val.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10px; font-weight: 700;")
         self.set_metric(self._last_pct)
 
     def mouseReleaseEvent(self, event):
@@ -665,8 +669,10 @@ class MiniRingTile(QPushButton):
         self.apply_theme()
 
     def apply_theme(self):
+        cbg = theme.role_t("dock", "chip_bg")
+        cbdr = theme.role_t("dock", "chip_border")
         self.setStyleSheet(
-            f"QPushButton {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,26); border-radius: 9px; }} "
+            f"QPushButton {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px; }} "
             f"QPushButton:hover {{ background: {theme.accent_rgba(30)}; border-color: {theme.accent_rgba(140)}; }}"
         )
         self.update()
@@ -681,14 +687,14 @@ class MiniRingTile(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         rect = QRectF(5.5, 5.5, 23.0, 23.0)
-        p.setPen(QPen(QColor(255, 255, 255, 42), 2.5))
+        p.setPen(QPen(QColor(*theme.role_t("dock", "track_rgba")), 2.5))
         p.drawEllipse(rect)
 
         p.setPen(QPen(self._color, 2.5, Qt.SolidLine, Qt.RoundCap))
         span = int(-round((self._percent / 100.0) * 360.0 * 16.0))
         p.drawArc(rect, 90 * 16, span)
 
-        p.setPen(QColor(theme.t("text_primary")))
+        p.setPen(QColor(theme.role_t("dock", "text_primary")))
         font = p.font()
         font.setFamily(theme.FONT_MONO)
         font.setPointSize(7)
@@ -708,8 +714,10 @@ class SleekClockPill(QPushButton):
         self.apply_theme()
 
     def apply_theme(self):
+        cbg = theme.role_t("dock", "chip_bg")
+        cbdr = theme.role_t("dock", "chip_border")
         self.setStyleSheet(
-            f"QPushButton {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,24); border-radius: 9px; }} "
+            f"QPushButton {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px; }} "
             f"QPushButton:hover {{ background: {theme.accent_rgba(28)}; border-color: {theme.accent_rgba(135)}; }}"
         )
         self.update()
@@ -720,7 +728,7 @@ class SleekClockPill(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
 
-        p.setPen(QColor(theme.t("text_primary")))
+        p.setPen(QColor(theme.role_t("dock", "text_primary")))
         f_time = p.font()
         f_time.setFamily(theme.FONT_MONO)
         f_time.setPointSize(10.5)
@@ -728,10 +736,10 @@ class SleekClockPill(QPushButton):
         p.setFont(f_time)
         p.drawText(QRectF(5, 0, 56, 34), Qt.AlignCenter, now.strftime("%H:%M"))
 
-        p.setPen(QPen(QColor(255, 255, 255, 38), 1.0))
+        p.setPen(QPen(QColor(*theme.role_t("dock", "divider_rgba")), 1.0))
         p.drawLine(63, 8, 63, 26)
 
-        p.setPen(QColor(theme.t("accent")))
+        p.setPen(QColor(theme.role_t("dock", "accent_text")))
         f_day = p.font()
         f_day.setFamily(theme.FONT_UI)
         f_day.setPointSize(7)
@@ -739,7 +747,7 @@ class SleekClockPill(QPushButton):
         p.setFont(f_day)
         p.drawText(QRectF(66, 4, 44, 13), Qt.AlignCenter, now.strftime("%a").upper())
 
-        p.setPen(QColor(theme.t("text_secondary")))
+        p.setPen(QColor(theme.role_t("dock", "text_secondary")))
         f_date = p.font()
         f_date.setFamily(theme.FONT_UI)
         f_date.setPointSize(7)
@@ -820,7 +828,7 @@ class FloatingDockWindow(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         self._outer_layout = outer
 
-        self._pill = theme.LiquidGlassFrame(self, alpha_offset=10)
+        self._pill = theme.LiquidGlassFrame(self, alpha_offset=10, surface_role="dock")
         self._pill.setObjectName("dockPill")
         self._pill.setFixedHeight(TASKBAR_PILL_H)
 
@@ -828,12 +836,12 @@ class FloatingDockWindow(QWidget):
         bar.setContentsMargins(10, 2, 10, 2)
         bar.setSpacing(10)
 
-        self._left_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=10)
+        self._left_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=10, surface_role="dock")
         lp_lay = QHBoxLayout(self._left_pill)
         lp_lay.setContentsMargins(8, 3, 8, 3)
         lp_lay.addWidget(self._build_left_zone())
 
-        self._center_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=12)
+        self._center_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=12, surface_role="dock")
         cp_lay = QHBoxLayout(self._center_pill)
         cp_lay.setContentsMargins(9, 2, 9, 2)
         cp_lay.setSpacing(5)
@@ -904,7 +912,7 @@ class FloatingDockWindow(QWidget):
         cp_lay.addWidget(self._capsule_right_sep)
         cp_lay.addWidget(self._capsule_quit_wrap)
 
-        self._right_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=10)
+        self._right_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=10, surface_role="dock")
         rp_lay = QHBoxLayout(self._right_pill)
         rp_lay.setContentsMargins(8, 3, 8, 3)
         rp_lay.addWidget(self._build_right_zone())
@@ -1067,29 +1075,44 @@ class FloatingDockWindow(QWidget):
 
     def apply_theme(self):
         acc = theme.t("accent")
+        acc_txt = theme.role_t("dock", "accent_text")
+        tp = theme.role_t("dock", "text_primary")
+        cbg = theme.role_t("dock", "chip_bg")
+        cbdr = theme.role_t("dock", "chip_border")
+        tile_css = (
+            f"QPushButton {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px; }} "
+            f"QPushButton:hover {{ border: 1.5px solid {acc}; background: {theme.accent_rgba(44)}; }}"
+        )
+
         vesper_ico = theme.make_vesper_icon(34)
         self._brand_btn.setIcon(vesper_ico)
         self._capsule_brand_btn.setIcon(vesper_ico)
         self._clock_pill.apply_theme()
-        self._weather_pill.setIcon(QIcon(theme.draw_vector_icon("cloud", 14, acc)))
+        self._weather_pill.setIcon(QIcon(theme.draw_vector_icon("cloud", 14, acc_txt)))
         self._weather_pill.setIconSize(QSize(14, 14))
         self._weather_pill.setStyleSheet(
-            f"QPushButton {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,24); border-radius: 9px; "
-            f"padding: 0 8px; color: {theme.t('text_primary')}; font-family: '{theme.FONT_MONO}'; font-size: 11px; font-weight: 700; }} "
+            f"QPushButton {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px; "
+            f"padding: 0 8px; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 11px; font-weight: 700; }} "
             f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(30)}; }}"
         )
         self._mini_ring.apply_theme()
         self._cpu_pill.apply_theme()
         self._gpu_pill.apply_theme()
         self._ram_pill.apply_theme()
-        self._audio_btn.setIcon(QIcon(theme.draw_vector_icon("headset", 15, acc)))
+        self._audio_btn.setIcon(QIcon(theme.draw_vector_icon("headset", 15, acc_txt)))
         self._audio_btn.setStyleSheet(
             f"QPushButton {{ background: {theme.accent_rgba(22)}; border: 1px solid {theme.accent_rgba(78)}; border-radius: 9px; }} "
             f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(44)}; }}"
         )
-        self._color_picker_btn.setIcon(QIcon(theme.draw_vector_icon("eyedropper", 15, theme.t("text_primary"))))
-        self._snip_btn.setIcon(QIcon(theme.draw_vector_icon("camera", 15, theme.t("text_primary"))))
-        self._widgets_btn.setIcon(QIcon(theme.draw_vector_icon("widgets", 15, theme.t("text_primary"))))
+        for btn, kind in (
+            (self._search_btn, "search"),
+            (self._notes_btn, "notes"),
+            (self._color_picker_btn, "eyedropper"),
+            (self._snip_btn, "camera"),
+            (self._widgets_btn, "widgets"),
+        ):
+            btn.setIcon(QIcon(theme.draw_vector_icon(kind, 15, tp)))
+            btn.setStyleSheet(tile_css)
         self.refresh_widget_lock_state()
         power_ico = QIcon(theme.draw_vector_icon("power", 14, theme.t("danger")))
         self._quit_btn.setIcon(power_ico)
@@ -1103,13 +1126,18 @@ class FloatingDockWindow(QWidget):
     def _refresh_clipboard_badge(self):
         count = len(self._clipboard.items())
         acc = theme.t("accent")
-        self._clip_btn.setIcon(QIcon(theme.draw_vector_icon("clipboard", 14, acc if count > 0 else theme.t("text_secondary"))))
+        acc_txt = theme.role_t("dock", "accent_text")
+        tp = theme.role_t("dock", "text_primary")
+        ts = theme.role_t("dock", "text_secondary")
+        cbg = theme.role_t("dock", "chip_bg")
+        cbdr = theme.role_t("dock", "chip_border")
+        self._clip_btn.setIcon(QIcon(theme.draw_vector_icon("clipboard", 14, acc_txt if count > 0 else ts)))
         self._clip_btn.setIconSize(QSize(14, 14))
         self._clip_btn.setText(f" {count}")
         self._clip_btn.setStyleSheet(
-            f"QPushButton {{ background: {theme.accent_rgba(24) if count > 0 else 'rgba(255,255,255,14)'}; "
-            f"border: 1px solid {theme.accent_rgba(92) if count > 0 else 'rgba(255,255,255,24)'}; "
-            f"border-radius: 9px; padding: 0 8px; color: {theme.t('text_primary')}; font-family: '{theme.FONT_MONO}'; font-size: 11px; font-weight: 700; }} "
+            f"QPushButton {{ background: {theme.accent_rgba(24) if count > 0 else cbg}; "
+            f"border: 1px solid {theme.accent_rgba(92) if count > 0 else cbdr}; "
+            f"border-radius: 9px; padding: 0 8px; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 11px; font-weight: 700; }} "
             f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(46)}; }}"
         )
 
@@ -1236,13 +1264,16 @@ class FloatingDockWindow(QWidget):
         mode = self._settings.get("widget_layout_mode", "snap")
         locked = (mode == "locked") or bool(self._settings.get("widgets_locked", False))
         acc = theme.t("accent")
-        ico = QIcon(theme.draw_vector_icon("lock" if locked else "unlock", 14, theme.t("warn") if locked else theme.t("text_primary")))
+        tp = theme.role_t("dock", "text_primary")
+        cbg = theme.role_t("dock", "chip_bg")
+        cbdr = theme.role_t("dock", "chip_border")
+        ico = QIcon(theme.draw_vector_icon("lock" if locked else "unlock", 14, theme.t("warn") if locked else tp))
         tip = (
             "Widget sedang terkunci (klik untuk buka kunci)" if locked else "Kunci posisi & ukuran semua widget"
         )
         css = (
-            f"QPushButton {{ background: {'rgba(245,158,11,34)' if locked else 'rgba(255,255,255,14)'}; "
-            f"border: 1px solid {'rgba(245,158,11,115)' if locked else 'rgba(255,255,255,26)'}; border-radius: 9px; }} "
+            f"QPushButton {{ background: {'rgba(245,158,11,34)' if locked else cbg}; "
+            f"border: 1px solid {'rgba(245,158,11,115)' if locked else cbdr}; border-radius: 9px; }} "
             f"QPushButton:hover {{ border: 1.5px solid {acc}; background: {theme.accent_rgba(44)}; }}"
         )
         for btn in (self._lock_widgets_btn, self._capsule_lock_btn):
@@ -1383,12 +1414,15 @@ class FloatingDockWindow(QWidget):
         self._clear_layout(self._center_row)
         self._running_ticks.clear()
         acc = theme.t("accent")
+        tp = theme.role_t("dock", "text_primary")
+        cbg = theme.role_t("dock", "chip_bg")
+        cbdr = theme.role_t("dock", "chip_border")
 
         if self._settings.get("dock_show_explorer", True):
             files_btn = self._make_styled_tile(
-                QIcon(theme.draw_vector_icon("folder", 16, theme.t("text_primary"))),
+                QIcon(theme.draw_vector_icon("folder", 16, tp)),
                 "Buka File Explorer Windows",
-                "background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,26); border-radius: 9px;",
+                f"background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px;",
                 lambda: self._on_open_explorer(None),
                 icon_size=16,
                 btn_size=34,
@@ -1398,7 +1432,7 @@ class FloatingDockWindow(QWidget):
         if self._settings.get("dock_show_music_jump", True):
             m_name = self._settings.get("music_player_name") or "Pemutar Musik"
             m_path = self._settings.get("music_player_path") or ""
-            m_icon = self._icon_provider.icon(QFileInfo(m_path)) if (m_path and os.path.isfile(m_path)) else QIcon(theme.draw_vector_icon("music", 16, acc))
+            m_icon = self._icon_provider.icon(QFileInfo(m_path)) if (m_path and os.path.isfile(m_path)) else QIcon(theme.draw_vector_icon("music", 16, theme.role_t("dock", "accent_text")))
             m_tick = self._make_tick()
             if m_path:
                 proc_key = os.path.splitext(os.path.basename(m_path))[0].lower()
@@ -1420,9 +1454,9 @@ class FloatingDockWindow(QWidget):
             self._center_row.addWidget(self._make_app_tile(app))
 
         add_btn = self._make_styled_tile(
-            QIcon(theme.draw_vector_icon("plus", 15, theme.t("text_primary"))),
+            QIcon(theme.draw_vector_icon("plus", 15, tp)),
             "Tambah Aplikasi (Desktop & Microsoft Store) atau Drag & Drop file",
-            "background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,26); border-radius: 9px;",
+            f"background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px;",
             self._prompt_add_app,
             icon_size=15,
             btn_size=34,
@@ -1799,5 +1833,5 @@ class FloatingDockWindow(QWidget):
             self._widgets_tick.setStyleSheet(f"background-color: {color}; border-radius: 1px;")
         running = list_running_process_names()
         for key, tick in self._running_ticks:
-            color = theme.t("text_primary") if key in running else "transparent"
+            color = theme.role_t("dock", "text_primary") if key in running else "transparent"
             tick.setStyleSheet(f"background-color: {color}; border-radius: 1px;")

@@ -58,25 +58,28 @@ class AnalogClockDial(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
 
-        p.setBrush(QColor(255, 255, 255, 10))
-        p.setPen(QPen(QColor(255, 255, 255, 42), 1.3))
+        p.setBrush(QColor(*theme.role_t("widget:clock", "dial_fill_rgba")))
+        p.setPen(QPen(QColor(*theme.role_t("widget:clock", "dial_rim_rgba")), 1.3))
         p.drawEllipse(QPointF(cx, cy), r, r)
 
+        tick_hi = QColor(*theme.role_t("widget:clock", "dial_tick_hi_rgba"))
+        tick_lo = QColor(*theme.role_t("widget:clock", "dial_tick_lo_rgba"))
         for i in range(12):
             ang = math.radians(i * 30.0 - 90.0)
             inner = r - (r * 0.17 if i % 3 == 0 else r * 0.09)
-            p.setPen(QPen(QColor(255, 255, 255, 175 if i % 3 == 0 else 72), 1.3 if i % 3 == 0 else 1.0))
+            p.setPen(QPen(tick_hi if i % 3 == 0 else tick_lo, 1.3 if i % 3 == 0 else 1.0))
             p.drawLine(
                 QPointF(cx + math.cos(ang) * inner, cy + math.sin(ang) * inner),
                 QPointF(cx + math.cos(ang) * (r - 1.5), cy + math.sin(ang) * (r - 1.5)),
             )
 
+        hand_col = QColor(theme.role_t("widget:clock", "text_primary"))
         h_ang = math.radians(((now.hour % 12) + now.minute / 60.0) * 30.0 - 90.0)
-        p.setPen(QPen(QColor(theme.t("text_primary")), 2.3, Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(hand_col, 2.3, Qt.SolidLine, Qt.RoundCap))
         p.drawLine(QPointF(cx, cy), QPointF(cx + math.cos(h_ang) * (r * 0.48), cy + math.sin(h_ang) * (r * 0.48)))
 
         m_ang = math.radians((now.minute + now.second / 60.0) * 6.0 - 90.0)
-        p.setPen(QPen(QColor(theme.t("text_primary")), 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(hand_col, 1.6, Qt.SolidLine, Qt.RoundCap))
         p.drawLine(QPointF(cx, cy), QPointF(cx + math.cos(m_ang) * (r * 0.70), cy + math.sin(m_ang) * (r * 0.70)))
 
         s_ang = math.radians(now.second * 6.0 - 90.0)
@@ -90,10 +93,11 @@ class AnalogClockDial(QWidget):
 
 
 class MetricMiniRing(QWidget):
-    def __init__(self, min_sz: int = 46, stroke: float = 5.0, show_text: bool = True):
+    def __init__(self, min_sz: int = 46, stroke: float = 5.0, show_text: bool = True, role: str = "widget:system"):
         super().__init__()
         self._stroke = stroke
         self._show_text = show_text
+        self._role = role
         self._percent = 0.0
         self._color = QColor(theme.t("accent"))
         self.setMinimumSize(min_sz, min_sz)
@@ -113,7 +117,7 @@ class MetricMiniRing(QWidget):
         oy = (self.height() - side) / 2.0 + pad
         rect = QRectF(ox, oy, max(10.0, side - 2 * pad), max(10.0, side - 2 * pad))
 
-        p.setPen(QPen(QColor(255, 255, 255, 34), stroke))
+        p.setPen(QPen(QColor(*theme.role_t(self._role, "track_rgba")), stroke))
         p.drawEllipse(rect)
 
         p.setPen(QPen(self._color, stroke, Qt.SolidLine, Qt.RoundCap))
@@ -121,7 +125,7 @@ class MetricMiniRing(QWidget):
         p.drawArc(rect, 90 * 16, span)
 
         if self._show_text:
-            p.setPen(QColor(theme.t("text_primary")))
+            p.setPen(QColor(theme.role_t(self._role, "text_primary")))
             f = QFont(theme.FONT_MONO)
             f.setPixelSize(max(11, min(26, int(side * 0.23))))
             f.setBold(True)
@@ -153,7 +157,7 @@ class FloatingWidgetTile(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        self.card = theme.LiquidGlassFrame(self, alpha_offset=-6)
+        self.card = theme.LiquidGlassFrame(self, alpha_offset=-6, surface_role=f"widget:{key}")
         self.card.setObjectName("vesperGlassCard")
         self.card.setMouseTracking(True)
         outer.addWidget(self.card)
@@ -526,7 +530,7 @@ class GlassWidgetsWindow:
 
     def _build_battery_tile(self):
         tile = self._register_tile("battery", "widget_battery", (88, 114), (82, 98), (180, 180))
-        self._batt_ring = MetricMiniRing(min_sz=46, stroke=4.6, show_text=False)
+        self._batt_ring = MetricMiniRing(min_sz=46, stroke=4.6, show_text=False, role="widget:battery")
         self._batt_pct = QLabel("100%")
         self._batt_pct.setAlignment(Qt.AlignCenter)
         self._batt_mode = QLabel("Daya")
@@ -1253,11 +1257,16 @@ class GlassWidgetsWindow:
         return tile.scale_factor() if tile is not None else 1.0
 
     def _apply_tile_typography(self, key: str):
+        role = f"widget:{key}"
         acc = theme.t("accent")
+        acc_txt = theme.role_t(role, "accent_text")
         acc_on = theme.t("accent_on")
-        tp = theme.t("text_primary")
-        ts = theme.t("text_secondary")
-        tm = theme.t("text_muted")
+        tp = theme.role_t(role, "text_primary")
+        ts = theme.role_t(role, "text_secondary")
+        tm = theme.role_t(role, "text_muted")
+        cbg = theme.role_t(role, "chip_bg")
+        chov = theme.role_t(role, "chip_hover")
+        cbdr = theme.role_t(role, "chip_border")
         sc = self._tile_scale(key)
 
         if key == "clock":
@@ -1271,9 +1280,9 @@ class GlassWidgetsWindow:
         elif key == "weather":
             ico_sz = max(26, min(58, int(30 * sc)))
             self._w_icon.setFixedSize(max(40, ico_sz + 12), max(40, ico_sz + 12))
-            self._w_icon.setPixmap(theme.draw_vector_icon(self._last_weather_icon, ico_sz, acc))
+            self._w_icon.setPixmap(theme.draw_vector_icon(self._last_weather_icon, ico_sz, acc_txt))
             self._w_city.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: {14.0 * sc:.1f}px; font-weight: 700;")
-            self._w_cond.setStyleSheet(f"border: none; background: transparent; color: {acc}; font-family: '{theme.FONT_UI}'; font-size: {12.0 * sc:.1f}px; font-weight: 600;")
+            self._w_cond.setStyleSheet(f"border: none; background: transparent; color: {acc_txt}; font-family: '{theme.FONT_UI}'; font-size: {12.0 * sc:.1f}px; font-weight: 600;")
             self._w_hilo.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: {11.0 * sc:.1f}px;")
             self._w_temp.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: {28.0 * sc:.1f}px; font-weight: 700;")
         elif key == "system":
@@ -1290,7 +1299,7 @@ class GlassWidgetsWindow:
             )
             if not self._art_cache_key:
                 ic_sz = max(16, int(18 * sc))
-                self._art_btn.setIcon(QIcon(theme.draw_vector_icon("music", ic_sz, acc)))
+                self._art_btn.setIcon(QIcon(theme.draw_vector_icon("music", ic_sz, acc_txt)))
                 self._art_btn.setIconSize(QSize(ic_sz, ic_sz))
             self._media_title.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: {12.5 * sc:.1f}px; font-weight: 700;")
             self._media_sub.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_UI}'; font-size: {11.0 * sc:.1f}px;")
@@ -1309,21 +1318,21 @@ class GlassWidgetsWindow:
                     b.setStyleSheet(f"QPushButton {{ background: {acc}; border: none; border-radius: {rad}px; }} QPushButton:hover {{ background: {theme.t('accent_soft')}; }}")
                 else:
                     b.setIcon(QIcon(theme.draw_vector_icon(kind, isz, tp)))
-                    b.setStyleSheet(f"QPushButton {{ background: rgba(255,255,255,16); border: none; border-radius: {rad}px; }} QPushButton:hover {{ background: rgba(255,255,255,34); }}")
+                    b.setStyleSheet(f"QPushButton {{ background: {cbg}; border: none; border-radius: {rad}px; }} QPushButton:hover {{ background: {chov}; }}")
         elif key == "battery":
             self._batt_pct.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: {13.5 * sc:.1f}px; font-weight: 700;")
             self._batt_mode.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_UI}'; font-size: {11.0 * sc:.1f}px;")
         elif key == "calendar":
             for nb, k in ((self._cal_prev_btn, "chevron_left"), (self._cal_next_btn, "chevron_right")):
                 nb.setIcon(QIcon(theme.draw_vector_icon(k, max(12, int(13 * sc)), ts)))
-                nb.setStyleSheet("QPushButton { background: rgba(255,255,255,10); border: none; border-radius: 7px; } QPushButton:hover { background: rgba(255,255,255,26); }")
-            self._cal_title.setStyleSheet(f"border: none; background: transparent; color: {acc}; font-family: '{theme.FONT_UI}'; font-size: {13.5 * sc:.1f}px; font-weight: 700; letter-spacing: 0.4px;")
+                nb.setStyleSheet(f"QPushButton {{ background: {cbg}; border: none; border-radius: 7px; }} QPushButton:hover {{ background: {chov}; }}")
+            self._cal_title.setStyleSheet(f"border: none; background: transparent; color: {acc_txt}; font-family: '{theme.FONT_UI}'; font-size: {13.5 * sc:.1f}px; font-weight: 700; letter-spacing: 0.4px;")
             self._todo_title.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: {12.5 * sc:.1f}px; font-weight: 700;")
-            self._todo_count.setStyleSheet(f"border: none; background: transparent; color: {acc}; font-family: '{theme.FONT_MONO}'; font-size: {12.5 * sc:.1f}px; font-weight: 700;")
+            self._todo_count.setStyleSheet(f"border: none; background: transparent; color: {acc_txt}; font-family: '{theme.FONT_MONO}'; font-size: {12.5 * sc:.1f}px; font-weight: 700;")
             self._draft_todo_icon = str(self._settings.get("todo_default_icon", "task"))
             self._refresh_draft_icon_btn()
             self._todo_input.setStyleSheet(
-                f"QLineEdit {{ background: rgba(255,255,255,12); color: {tp}; border: 1px solid rgba(255,255,255,26); border-radius: 8px; padding: 5px 9px; font-family: '{theme.FONT_UI}'; font-size: {12.5 * sc:.1f}px; }} "
+                f"QLineEdit {{ background: {cbg}; color: {tp}; border: 1px solid {cbdr}; border-radius: 8px; padding: 5px 9px; font-family: '{theme.FONT_UI}'; font-size: {12.5 * sc:.1f}px; }} "
                 f"QLineEdit:focus {{ border-color: {acc}; }}"
             )
             self._todo_add_btn.setIcon(QIcon(theme.draw_vector_icon("plus", 14, acc_on)))
@@ -1333,9 +1342,9 @@ class GlassWidgetsWindow:
             self._render_todos()
         elif key == "favorites":
             self._fav_title.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: {11.5 * sc:.1f}px; font-weight: 700; letter-spacing: 0.5px;")
-            self._fav_add_btn.setIcon(QIcon(theme.draw_vector_icon("plus", 12, acc)))
+            self._fav_add_btn.setIcon(QIcon(theme.draw_vector_icon("plus", 12, acc_txt)))
             self._fav_add_btn.setStyleSheet(
-                f"QPushButton {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,24); border-radius: 6px; }} "
+                f"QPushButton {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 6px; }} "
                 f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(32)}; }}"
             )
             self._render_favorites()
@@ -1344,15 +1353,15 @@ class GlassWidgetsWindow:
             self._sb_greet_prefix.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_UI}'; font-size: {13.5 * sc:.1f}px; font-weight: 500;")
             self._sb_greet_name.setText(gname)
             self._sb_greet_name.setStyleSheet(
-                f"border: none; background: {theme.accent_rgba(30)}; color: {acc}; border-radius: 7px; padding: 1px 8px; "
+                f"border: none; background: {theme.accent_rgba(30)}; color: {acc_txt}; border-radius: 7px; padding: 1px 8px; "
                 f"font-family: '{theme.FONT_UI}'; font-size: {13.5 * sc:.1f}px; font-weight: 700;"
             )
-            self._sb_hint.setStyleSheet(f"border: none; background: transparent; color: {acc}; font-family: '{theme.FONT_MONO}'; font-size: {11.0 * sc:.1f}px; font-weight: 700;")
-            self._sb_icon.setPixmap(theme.draw_vector_icon("search", max(15, int(16 * sc)), acc))
+            self._sb_hint.setStyleSheet(f"border: none; background: transparent; color: {acc_txt}; font-family: '{theme.FONT_MONO}'; font-size: {11.0 * sc:.1f}px; font-weight: 700;")
+            self._sb_icon.setPixmap(theme.draw_vector_icon("search", max(15, int(16 * sc)), acc_txt))
             self._sb_input.setStyleSheet(
-                f"QLineEdit {{ background: rgba(255,255,255,12); color: {tp}; border: 1px solid rgba(255,255,255,26); "
+                f"QLineEdit {{ background: {cbg}; color: {tp}; border: 1px solid {cbdr}; "
                 f"border-radius: 10px; padding: 5px 10px; font-family: '{theme.FONT_UI}'; font-size: {13.0 * sc:.1f}px; }} "
-                f"QLineEdit:focus {{ border-color: {acc}; background: rgba(255,255,255,18); }}"
+                f"QLineEdit:focus {{ border-color: {acc}; background: {chov}; }}"
             )
             self._sb_go_btn.setIcon(QIcon(theme.draw_vector_icon("chevron_right", 14, acc_on)))
             self._sb_go_btn.setStyleSheet(f"QPushButton {{ background: {acc}; border: none; border-radius: 10px; }} QPushButton:hover {{ background: {theme.t('accent_soft')}; }}")
@@ -1608,7 +1617,7 @@ class GlassWidgetsWindow:
         for c, day_letter in enumerate(("S", "M", "T", "W", "T", "F", "S")):
             lbl = QLabel(day_letter)
             lbl.setAlignment(Qt.AlignCenter)
-            clr = theme.t("text_muted") if c in (0, 6) else theme.t("text_secondary")
+            clr = theme.role_t("widget:calendar", "text_muted") if c in (0, 6) else theme.role_t("widget:calendar", "text_secondary")
             lbl.setStyleSheet(f"border: none; background: transparent; color: {clr}; font-family: '{theme.FONT_UI}'; font-size: {max(9.5, min(15.0, 11.0 * cal_sc)):.1f}px; font-weight: 700;")
             self._cal_grid.addWidget(lbl, 0, c)
 
@@ -1682,7 +1691,7 @@ class GlassWidgetsWindow:
                     else:
                         css = (
                             f"QPushButton {{ border: 1px solid rgba({dc.red()}, {dc.green()}, {dc.blue()}, 125); "
-                            f"background: rgba({dc.red()}, {dc.green()}, {dc.blue()}, 26); color: {theme.t('text_primary')}; "
+                            f"background: rgba({dc.red()}, {dc.green()}, {dc.blue()}, 26); color: {theme.role_t('widget:calendar', 'text_primary')}; "
                             f"border-radius: 7px; font-family: '{theme.FONT_MONO}'; font-size: {cal_fs}; font-weight: 600; }} "
                             f"QPushButton:hover {{ background: rgba({dc.red()}, {dc.green()}, {dc.blue()}, 54); }}"
                         )
@@ -1690,10 +1699,10 @@ class GlassWidgetsWindow:
                 elif is_sel:
                     css = f"QPushButton {{ border: none; background: {acc}; color: {acc_on}; border-radius: 7px; font-family: '{theme.FONT_MONO}'; font-size: {cal_fs}; font-weight: 700; }}"
                 elif is_today:
-                    css = f"QPushButton {{ border: 1px solid {acc}; background: {theme.accent_rgba(24)}; color: {theme.t('text_primary')}; border-radius: 7px; font-family: '{theme.FONT_MONO}'; font-size: {cal_fs}; font-weight: 700; }}"
+                    css = f"QPushButton {{ border: 1px solid {acc}; background: {theme.accent_rgba(24)}; color: {theme.role_t('widget:calendar', 'text_primary')}; border-radius: 7px; font-family: '{theme.FONT_MONO}'; font-size: {cal_fs}; font-weight: 700; }}"
                 else:
-                    clr = theme.t("text_secondary") if c in (0, 6) else theme.t("text_primary")
-                    css = f"QPushButton {{ border: none; background: transparent; color: {clr}; border-radius: 7px; font-family: '{theme.FONT_MONO}'; font-size: {cal_fs}; }} QPushButton:hover {{ background: rgba(255,255,255,20); }}"
+                    clr = theme.role_t("widget:calendar", "text_secondary") if c in (0, 6) else theme.role_t("widget:calendar", "text_primary")
+                    css = f"QPushButton {{ border: none; background: transparent; color: {clr}; border-radius: 7px; font-family: '{theme.FONT_MONO}'; font-size: {cal_fs}; }} QPushButton:hover {{ background: {theme.role_t('widget:calendar', 'chip_hover')}; }}"
                 btn.setStyleSheet(css)
                 btn.clicked.connect(lambda checked=False, iso=d_iso: self._select_date(iso))
                 self._cal_grid.addWidget(btn, r, c, Qt.AlignCenter)
@@ -1807,7 +1816,7 @@ class GlassWidgetsWindow:
 
         if not day_list and not ext_list:
             empty = QLabel("Belum ada tugas atau jadwal di tanggal ini.")
-            empty.setStyleSheet(f"border: none; background: transparent; color: {theme.t('text_muted')}; font-family: '{theme.FONT_UI}'; font-size: 11.5px; padding: 3px;")
+            empty.setStyleSheet(f"border: none; background: transparent; color: {theme.role_t('widget:calendar', 'text_muted')}; font-family: '{theme.FONT_UI}'; font-size: 11.5px; padding: 3px;")
             self._todo_list_col.addWidget(empty)
             self._todo_list_col.addStretch(1)
             return
@@ -1844,33 +1853,33 @@ class GlassWidgetsWindow:
                 chk.setIcon(QIcon(theme.draw_vector_icon("check", 11, acc_on)))
                 chk.setStyleSheet(f"QPushButton {{ background: {acc}; border: none; border-radius: 5px; }}")
             else:
-                chk.setStyleSheet(f"QPushButton {{ background: transparent; border: 1px solid rgba(255,255,255,80); border-radius: 5px; }} QPushButton:hover {{ border-color: {row_tint_hex}; }}")
+                chk.setStyleSheet(f"QPushButton {{ background: transparent; border: 1px solid {theme.role_t('widget:calendar', 'chip_border')}; border-radius: 5px; }} QPushButton:hover {{ border-color: {row_tint_hex}; }}")
             chk.clicked.connect(lambda checked=False, tid=task["id"]: self._toggle_todo(tid))
 
             ico_btn = QPushButton()
             ico_btn.setFixedSize(22, 22)
             ico_btn.setCursor(Qt.PointingHandCursor)
             ico_btn.setToolTip("Klik untuk mengganti ikon tugas ini")
-            ico_col = theme.t("text_muted") if done else row_tint_hex
+            ico_col = theme.role_t("widget:calendar", "text_muted") if done else row_tint_hex
             ico_btn.setIcon(QIcon(theme.draw_vector_icon(task_icon, 14, ico_col)))
             ico_btn.setIconSize(QSize(14, 14))
             ico_btn.setStyleSheet(
                 "QPushButton { background: transparent; border: none; border-radius: 5px; } "
-                "QPushButton:hover { background: rgba(255,255,255,22); }"
+                f"QPushButton:hover {{ background: {theme.role_t('widget:calendar', 'chip_hover')}; }}"
             )
             ico_btn.clicked.connect(lambda checked=False, tid=task["id"], b=ico_btn: self._change_task_icon(tid, b))
 
             txt = QLabel(task["text"])
             txt.setWordWrap(True)
             txt.setStyleSheet(
-                f"border: none; background: transparent; color: {theme.t('text_muted') if done else theme.t('text_primary')}; "
+                f"border: none; background: transparent; color: {theme.role_t('widget:calendar', 'text_muted') if done else theme.role_t('widget:calendar', 'text_primary')}; "
                 f"font-family: '{theme.FONT_UI}'; font-size: 12.5px; text-decoration: {'line-through' if done else 'none'};"
             )
 
             del_b = QPushButton()
             del_b.setFixedSize(20, 20)
             del_b.setCursor(Qt.PointingHandCursor)
-            del_b.setIcon(QIcon(theme.draw_vector_icon("close", 10, theme.t("text_muted"))))
+            del_b.setIcon(QIcon(theme.draw_vector_icon("close", 10, theme.role_t("widget:calendar", "text_muted"))))
             del_b.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 5px; } QPushButton:hover { background: rgba(244,63,94,55); }")
             del_b.clicked.connect(lambda checked=False, tid=task["id"]: self._delete_todo(tid))
 
