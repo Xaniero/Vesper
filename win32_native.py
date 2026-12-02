@@ -194,8 +194,25 @@ user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.IsZoomed.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -1068,6 +1085,110 @@ def trim_process_working_set():
         pass
 
 
+_KNOWN_GAME_PROCS = {
+    "robloxplayerbeta",
+    "minecraft.windows",
+    "valorant-win64-shipping",
+    "genshinimpact",
+    "starrail",
+    "zenlesszonezero",
+    "bh3",
+    "cs2",
+    "csgo",
+    "dota2",
+    "league of legends",
+    "gta5",
+    "r5apex",
+    "fortniteclient-win64-shipping",
+    "overwatch",
+    "tslgame",
+    "eldenring",
+    "cyberpunk2077",
+    "osu!",
+    "rocketleague",
+    "terraria",
+    "stardew valley",
+    "brawlhalla",
+    "rainbowsix",
+    "rainbowsix_vulkan",
+    "cod",
+    "warframe.x64",
+    "destiny2",
+    "narakabladepoint",
+    "client-win64-shipping",
+}
+
+_GAME_LAUNCHER_PROCS = {
+    "steam",
+    "steamwebhelper",
+    "epicgameslauncher",
+    "epicwebhelper",
+    "riotclientservices",
+    "riotclientux",
+    "riotclientuxrender",
+    "hoyoplauncher",
+    "hyp",
+    "eadesktop",
+    "ealocalhostsvc",
+    "upc",
+    "ubisoftconnect",
+    "battle.net",
+    "xboxapp",
+    "xboxpcapp",
+    "gog galaxy",
+    "robloxstudiobeta",
+}
+
+_GAME_DIR_MARKERS = (
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\riot games\\",
+    "\\roblox\\versions\\",
+    "robloxcorporation.roblox",
+    "\\hoyoverse\\",
+    "\\ubisoft game launcher\\games\\",
+    "\\ea games\\",
+    "\\xboxgames\\",
+    "\\gog galaxy\\games\\",
+    "\\wuthering waves\\",
+)
+
+
+def _is_game_process(proc_low: str, exe_path_low: str, title_low: str) -> bool:
+    if not proc_low or proc_low in _GAME_LAUNCHER_PROCS:
+        return False
+    if proc_low in _KNOWN_GAME_PROCS:
+        return True
+    if proc_low.endswith("-win64-shipping") or proc_low.endswith("-win64-test"):
+        return True
+    if proc_low in ("javaw", "java") and "minecraft" in title_low:
+        return True
+    if proc_low in ("applicationframehost", "windows10universal") and (
+        "roblox" in title_low or "minecraft" in title_low
+    ):
+        return True
+    if exe_path_low:
+        for marker in _GAME_DIR_MARKERS:
+            if marker in exe_path_low:
+                return True
+    return False
+
+
+def _get_window_monitor_rect(hwnd):
+    hmon = user32.MonitorFromWindow(hwnd, 2)
+    if hmon:
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return mi.rcMonitor
+    rc = wintypes.RECT()
+    rc.left = 0
+    rc.top = 0
+    rc.right = user32.GetSystemMetrics(0)
+    rc.bottom = user32.GetSystemMetrics(1)
+    return rc
+
+
 def get_active_window_info(own_pid: int):
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
@@ -1087,13 +1208,15 @@ def get_active_window_info(own_pid: int):
     is_full = False
     if hwnd not in (user32.GetDesktopWindow(), user32.GetShellWindow()):
         proc_low = ""
+        exe_path_low = ""
         handle = kernel32.OpenProcess(0x1000, False, pid.value)
         if handle:
             try:
                 pbuf = ctypes.create_unicode_buffer(512)
                 psz = wintypes.DWORD(512)
                 if kernel32.QueryFullProcessImageNameW(handle, 0, pbuf, ctypes.byref(psz)):
-                    proc_low = os.path.splitext(os.path.basename(pbuf.value))[0].lower()
+                    exe_path_low = pbuf.value.lower()
+                    proc_low = os.path.splitext(os.path.basename(exe_path_low))[0]
             finally:
                 kernel32.CloseHandle(handle)
         shell_procs = ("explorer", "startmenuexperiencehost", "searchhost", "shellexperiencehost", "textinputhost")
@@ -1105,17 +1228,23 @@ def get_active_window_info(own_pid: int):
             except Exception:
                 pass
             if not is_full:
-                style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-                is_borderless = ((style & (WS_CAPTION | WS_THICKFRAME)) == 0)
-                if is_borderless:
-                    rect = wintypes.RECT()
-                    got_rect = (dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0)
-                    if not got_rect:
-                        got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
-                    if got_rect:
-                        sw = user32.GetSystemMetrics(0)
-                        sh = user32.GetSystemMetrics(1)
-                        if rect.left <= 0 and rect.top <= 0 and rect.right >= sw and rect.bottom >= sh:
+                rect = wintypes.RECT()
+                got_rect = (dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0)
+                if not got_rect:
+                    got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+                if got_rect:
+                    mon = _get_window_monitor_rect(hwnd)
+                    mon_w = max(1, mon.right - mon.left)
+                    mon_h = max(1, mon.bottom - mon.top)
+                    win_w = max(0, rect.right - rect.left)
+                    win_h = max(0, rect.bottom - rect.top)
+                    style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+                    is_borderless = ((style & (WS_CAPTION | WS_THICKFRAME)) == 0)
+                    if is_borderless:
+                        if rect.left <= mon.left + 2 and rect.top <= mon.top + 2 and rect.right >= mon.right - 2 and rect.bottom >= mon.bottom - 2:
+                            is_full = True
+                    elif _is_game_process(proc_low, exe_path_low, title.lower()):
+                        if bool(user32.IsZoomed(hwnd)) or (win_w >= mon_w * 0.85 and win_h >= mon_h * 0.85):
                             is_full = True
 
     if len(title) > 28:
