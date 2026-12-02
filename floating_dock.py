@@ -305,7 +305,7 @@ class AppPickerDialog(QDialog):
 
         self.setWindowTitle("Tambah Aplikasi ke Vesper")
         self.setWindowIcon(theme.make_vesper_icon(32))
-        self.setFixedSize(478, 520)
+        self._fit_and_center_above_dock()
         self.setStyleSheet(
             f"QDialog {{ background-color: #0B0D0F; color: {theme.t('text_primary')}; font-family: '{theme.FONT_UI}'; }}"
         )
@@ -572,6 +572,30 @@ class AppPickerDialog(QDialog):
             return
         self.selected_app = {"name": name, "path": safe_exe, "aumid": "", "icon_path": "", "type": "exe"}
         self.accept()
+
+    def _fit_and_center_above_dock(self):
+        screen = QApplication.primaryScreen()
+        top_reserve = 56
+        bottom_reserve = 108
+        if screen:
+            avail = screen.availableGeometry()
+            w = min(478, max(380, avail.width() - 36))
+            max_h = max(360, avail.height() - top_reserve - bottom_reserve)
+            h = min(520, max_h)
+            self.setFixedSize(w, h)
+            x = avail.x() + max(12, (avail.width() - w) // 2)
+            safe_h = max(h, avail.height() - top_reserve - bottom_reserve)
+            y = avail.y() + top_reserve + max(0, (safe_h - h) // 2)
+            max_y = avail.y() + avail.height() - bottom_reserve - h
+            y = max(avail.y() + 18, min(y, max_y))
+            self.move(x, y)
+        else:
+            self.setFixedSize(478, 520)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_and_center_above_dock()
+        QTimer.singleShot(0, self._fit_and_center_above_dock)
 
 
 class TelemetryPill(QFrame):
@@ -1738,7 +1762,7 @@ class FloatingDockWindow(QWidget):
             QMessageBox.critical(self, "Vesper Taskbar", f"Gagal membuka aplikasi: {exc}")
 
     def _prompt_add_app(self):
-        dlg = AppPickerDialog(self, allow_uwp=True)
+        dlg = AppPickerDialog(None, allow_uwp=True)
         if dlg.exec() == QDialog.Accepted and dlg.selected_app:
             if self._add_app_if_new(dlg.selected_app):
                 save_settings(self._settings)

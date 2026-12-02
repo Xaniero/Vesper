@@ -180,6 +180,8 @@ user32.SetWindowLongW.restype = wintypes.LONG
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
@@ -1189,6 +1191,73 @@ def _get_window_monitor_rect(hwnd):
     return rc
 
 
+def _get_hwnd_proc_info(pid_val: int):
+    proc_low = ""
+    exe_path_low = ""
+    if not pid_val:
+        return proc_low, exe_path_low
+    handle = kernel32.OpenProcess(0x1000, False, pid_val)
+    if handle:
+        try:
+            pbuf = ctypes.create_unicode_buffer(512)
+            psz = wintypes.DWORD(512)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, pbuf, ctypes.byref(psz)):
+                exe_path_low = pbuf.value.lower()
+                proc_low = os.path.splitext(os.path.basename(exe_path_low))[0]
+        finally:
+            kernel32.CloseHandle(handle)
+    return proc_low, exe_path_low
+
+
+def _get_hwnd_class_low(hwnd) -> str:
+    cbuf = ctypes.create_unicode_buffer(128)
+    clen = user32.GetClassNameW(hwnd, cbuf, 128)
+    return cbuf.value.strip().lower() if clen > 0 else ""
+
+
+def _is_snipping_window(hwnd, proc_low: str, class_low: str) -> bool:
+    if proc_low == "screenclippinghost":
+        return True
+    if class_low in ("screenclippinghost", "microsoft-windows-snippertoolbar", "microsoft-windows-snippercaptureform"):
+        return True
+    if "screenclipping" in class_low or "snippertoolbar" in class_low or "snippercapture" in class_low:
+        return True
+    if proc_low in ("snippingtool", "screensketch", "flameshot", "lightshot", "sharex"):
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        is_borderless = ((style & (WS_CAPTION | WS_THICKFRAME)) == 0)
+        if is_borderless:
+            rect = wintypes.RECT()
+            got_rect = (dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0)
+            if not got_rect:
+                got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+            if got_rect:
+                mon = _get_window_monitor_rect(hwnd)
+                mon_w = max(1, mon.right - mon.left)
+                mon_h = max(1, mon.bottom - mon.top)
+                if (rect.right - rect.left) >= mon_w * 0.85 and (rect.bottom - rect.top) >= mon_h * 0.85:
+                    return True
+    return False
+
+
+def is_screen_snipping_active(own_pid: int = 0) -> bool:
+    for cls in ("ScreenClippingHost", "Microsoft-Windows-SnipperToolbar", "Microsoft-Windows-SnipperCaptureForm"):
+        sh = user32.FindWindowW(cls, None)
+        if sh and bool(user32.IsWindowVisible(sh)):
+            return True
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if own_pid and pid.value == own_pid:
+        return False
+    class_low = _get_hwnd_class_low(hwnd)
+    if "screenclipping" in class_low or "snippertoolbar" in class_low or "snippercapture" in class_low:
+        return True
+    proc_low, _ = _get_hwnd_proc_info(pid.value)
+    return _is_snipping_window(hwnd, proc_low, class_low)
+
+
 def get_active_window_info(own_pid: int):
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
@@ -1202,50 +1271,46 @@ def get_active_window_info(own_pid: int):
     buf = ctypes.create_unicode_buffer(256)
     length = user32.GetWindowTextW(hwnd, buf, 256)
     title = buf.value.strip() if length > 0 else ""
-    if not title or title.lower() == "program manager":
+
+    if hwnd in (user32.GetDesktopWindow(), user32.GetShellWindow()) or title.lower() == "program manager":
+        return "Desktop", False
+
+    proc_low, exe_path_low = _get_hwnd_proc_info(pid.value)
+    class_low = _get_hwnd_class_low(hwnd)
+    if _is_snipping_window(hwnd, proc_low, class_low):
+        return "Screen Snip", True
+
+    if not title:
         return "Desktop", False
 
     is_full = False
-    if hwnd not in (user32.GetDesktopWindow(), user32.GetShellWindow()):
-        proc_low = ""
-        exe_path_low = ""
-        handle = kernel32.OpenProcess(0x1000, False, pid.value)
-        if handle:
-            try:
-                pbuf = ctypes.create_unicode_buffer(512)
-                psz = wintypes.DWORD(512)
-                if kernel32.QueryFullProcessImageNameW(handle, 0, pbuf, ctypes.byref(psz)):
-                    exe_path_low = pbuf.value.lower()
-                    proc_low = os.path.splitext(os.path.basename(exe_path_low))[0]
-            finally:
-                kernel32.CloseHandle(handle)
-        shell_procs = ("explorer", "startmenuexperiencehost", "searchhost", "shellexperiencehost", "textinputhost")
-        if proc_low not in shell_procs:
-            try:
-                qstate = ctypes.c_int(0)
-                if shell32.SHQueryUserNotificationState(ctypes.byref(qstate)) == 0 and qstate.value in (3, 4):
-                    is_full = True
-            except Exception:
-                pass
-            if not is_full:
-                rect = wintypes.RECT()
-                got_rect = (dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0)
-                if not got_rect:
-                    got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
-                if got_rect:
-                    mon = _get_window_monitor_rect(hwnd)
-                    mon_w = max(1, mon.right - mon.left)
-                    mon_h = max(1, mon.bottom - mon.top)
-                    win_w = max(0, rect.right - rect.left)
-                    win_h = max(0, rect.bottom - rect.top)
-                    style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-                    is_borderless = ((style & (WS_CAPTION | WS_THICKFRAME)) == 0)
-                    if is_borderless:
-                        if rect.left <= mon.left + 2 and rect.top <= mon.top + 2 and rect.right >= mon.right - 2 and rect.bottom >= mon.bottom - 2:
-                            is_full = True
-                    elif _is_game_process(proc_low, exe_path_low, title.lower()):
-                        if bool(user32.IsZoomed(hwnd)) or (win_w >= mon_w * 0.85 and win_h >= mon_h * 0.85):
-                            is_full = True
+    shell_procs = ("explorer", "startmenuexperiencehost", "searchhost", "shellexperiencehost", "textinputhost")
+    if proc_low not in shell_procs:
+        try:
+            qstate = ctypes.c_int(0)
+            if shell32.SHQueryUserNotificationState(ctypes.byref(qstate)) == 0 and qstate.value in (3, 4):
+                is_full = True
+        except Exception:
+            pass
+        if not is_full:
+            rect = wintypes.RECT()
+            got_rect = (dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0)
+            if not got_rect:
+                got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+            if got_rect:
+                mon = _get_window_monitor_rect(hwnd)
+                mon_w = max(1, mon.right - mon.left)
+                mon_h = max(1, mon.bottom - mon.top)
+                win_w = max(0, rect.right - rect.left)
+                win_h = max(0, rect.bottom - rect.top)
+                style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+                is_borderless = ((style & (WS_CAPTION | WS_THICKFRAME)) == 0)
+                if is_borderless:
+                    if rect.left <= mon.left + 2 and rect.top <= mon.top + 2 and rect.right >= mon.right - 2 and rect.bottom >= mon.bottom - 2:
+                        is_full = True
+                elif _is_game_process(proc_low, exe_path_low, title.lower()):
+                    if bool(user32.IsZoomed(hwnd)) or (win_w >= mon_w * 0.85 and win_h >= mon_h * 0.85):
+                        is_full = True
 
     if len(title) > 28:
         title = title[:27] + "..."

@@ -565,12 +565,12 @@ class VesperSettingsDialog(QDialog):
     def _fit_and_center_above_dock(self):
         screen = QApplication.primaryScreen()
         dock_h = max(44, min(78, int(self._settings.get("dock_height_px", 52))))
-        bottom_reserve = dock_h + 26
-        top_reserve = 46
+        bottom_reserve = dock_h + 48
+        top_reserve = 52
         if screen:
             avail = screen.availableGeometry()
-            w = min(780, max(660, avail.width() - 40))
-            max_h = max(420, avail.height() - bottom_reserve - top_reserve)
+            w = min(780, max(640, avail.width() - 40))
+            max_h = max(400, avail.height() - bottom_reserve - top_reserve)
             h = min(560, max_h)
             self.setFixedSize(w, h)
             x = avail.x() + max(12, (avail.width() - w) // 2)
@@ -585,6 +585,7 @@ class VesperSettingsDialog(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self._fit_and_center_above_dock()
+        QTimer.singleShot(0, self._fit_and_center_above_dock)
         apply_win11_acrylic(int(self.winId()))
 
     def _preview_accent(self) -> str:
