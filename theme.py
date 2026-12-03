@@ -209,6 +209,7 @@ _ACTIVE_THEME = {
     "surface_rgb": (10, 13, 14),
     "card_rgb": (15, 20, 22),
     "glass_alpha": 196,
+    "widget_alpha": 196,
     "glass_radius": 18,
     "glass_sheen": True,
     "text_primary": "#F4F6F8",
@@ -319,7 +320,13 @@ def apply_theme_from_settings(settings: dict):
     _ACTIVE_THEME["accent_on"] = _contrast_text_on(accent)
     _ACTIVE_THEME["surface_rgb"] = preset["surface_rgb"]
     _ACTIVE_THEME["card_rgb"] = preset["card_rgb"]
-    _ACTIVE_THEME["glass_alpha"] = max(135, min(252, int(settings.get("glass_opacity", 196))))
+    glass_a = max(0, min(255, int(settings.get("glass_opacity", 196))))
+    _ACTIVE_THEME["glass_alpha"] = glass_a
+    w_op = settings.get("widget_opacity", -1)
+    if isinstance(w_op, int) and not isinstance(w_op, bool) and 0 <= w_op <= 255:
+        _ACTIVE_THEME["widget_alpha"] = w_op
+    else:
+        _ACTIVE_THEME["widget_alpha"] = glass_a
     _ACTIVE_THEME["glass_radius"] = max(8, min(26, int(settings.get("glass_radius", 18))))
     _ACTIVE_THEME["glass_sheen"] = bool(settings.get("glass_sheen", True))
     _ACTIVE_THEME["warn"] = preset["warn"]
@@ -378,13 +385,13 @@ def accent_rgba(alpha: int) -> str:
 
 def surface_rgba(alpha_offset: int = 0) -> str:
     r, g, b = _ACTIVE_THEME["surface_rgb"]
-    a = max(150, min(255, _ACTIVE_THEME["glass_alpha"] + alpha_offset))
+    a = max(0, min(255, _ACTIVE_THEME["glass_alpha"] + alpha_offset))
     return f"rgba({r}, {g}, {b}, {a})"
 
 
 def card_rgba(alpha_offset: int = -12) -> str:
     r, g, b = _ACTIVE_THEME["card_rgb"]
-    a = max(125, min(250, _ACTIVE_THEME["glass_alpha"] + alpha_offset))
+    a = max(0, min(250, _ACTIVE_THEME["glass_alpha"] + alpha_offset))
     return f"rgba({r}, {g}, {b}, {a})"
 
 
@@ -427,7 +434,9 @@ class LiquidGlassFrame(QFrame):
         r, g, b = info["rgb"]
         is_solid = bool(info["solid"])
         is_light = bool(info["is_light"])
-        glass_base = max(92, min(215, _ACTIVE_THEME["glass_alpha"] - 22 + self._alpha_offset))
+        raw_a = _ACTIVE_THEME["widget_alpha"] if self._surface_role.startswith("widget:") else _ACTIVE_THEME["glass_alpha"]
+        eff_offset = int(round(self._alpha_offset * min(1.0, raw_a / 140.0)))
+        glass_base = max(0, min(248, int(round(raw_a * 0.92)) + eff_offset))
         base_a = 253 if is_solid else glass_base
         acc = QColor(_ACTIVE_THEME["accent"])
 
@@ -439,6 +448,8 @@ class LiquidGlassFrame(QFrame):
         path.addRoundedRect(rect, rad, rad)
 
         bg = QLinearGradient(0, 0, 0, h)
+        top_boost = min(14, base_a // 2)
+        bot_boost = min(18 if is_light else 20, base_a // 2)
         if is_solid:
             if is_light:
                 bg.setColorAt(0.0, QColor(min(255, r + 6), min(255, g + 6), min(255, b + 6), 255))
@@ -447,32 +458,36 @@ class LiquidGlassFrame(QFrame):
                 bg.setColorAt(0.0, QColor(min(255, r + 8), min(255, g + 8), min(255, b + 8), 253))
                 bg.setColorAt(1.0, QColor(max(0, r - 4), max(0, g - 4), max(0, b - 4), 255))
         elif is_light:
-            bg.setColorAt(0.0, QColor(min(255, r + 10), min(255, g + 10), min(255, b + 10), min(225, base_a + 14)))
+            bg.setColorAt(0.0, QColor(min(255, r + 10), min(255, g + 10), min(255, b + 10), min(242, base_a + top_boost)))
             bg.setColorAt(0.5, QColor(r, g, b, base_a))
-            bg.setColorAt(1.0, QColor(max(0, r - 10), max(0, g - 8), max(0, b - 6), min(230, base_a + 18)))
+            bg.setColorAt(1.0, QColor(max(0, r - 10), max(0, g - 8), max(0, b - 6), min(246, base_a + bot_boost)))
         else:
-            bg.setColorAt(0.0, QColor(min(255, r + 16), min(255, g + 18), min(255, b + 20), min(225, base_a + 14)))
+            bg.setColorAt(0.0, QColor(min(255, r + 16), min(255, g + 18), min(255, b + 20), min(242, base_a + top_boost)))
             bg.setColorAt(0.45, QColor(r, g, b, base_a))
-            bg.setColorAt(1.0, QColor(max(0, r - 4), max(0, g - 4), max(0, b - 4), min(230, base_a + 20)))
+            bg.setColorAt(1.0, QColor(max(0, r - 4), max(0, g - 4), max(0, b - 4), min(246, base_a + bot_boost)))
         p.fillPath(path, bg)
 
-        if not is_solid and _ACTIVE_THEME.get("glass_sheen", True):
+        if not is_solid and _ACTIVE_THEME.get("glass_sheen", True) and base_a > 0:
+            sheen_scale = min(1.0, base_a / 110.0)
             p.save()
             p.setClipPath(path)
             sheen = QLinearGradient(0, 0, 0, h * 0.48)
-            sheen_top_a = 104 if is_light else (52 if not self._highlighted else 68)
+            sheen_top_a = int(round((104 if is_light else (52 if not self._highlighted else 68)) * sheen_scale))
+            sheen_mid_a = int(round((28 if is_light else 14) * sheen_scale))
             sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_top_a))
-            sheen.setColorAt(0.42, QColor(255, 255, 255, 28 if is_light else 14))
+            sheen.setColorAt(0.42, QColor(255, 255, 255, sheen_mid_a))
             sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(QRectF(0, 0, w, h * 0.48), sheen)
 
+            glow_a = int(round((38 if is_light else (46 if self._highlighted else 24)) * sheen_scale))
             accent_glow = QRadialGradient(QPointF(w * 0.5, 0.0), max(w * 0.45, 70.0))
-            accent_glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 38 if is_light else (46 if self._highlighted else 24)))
+            accent_glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), glow_a))
             accent_glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
             p.fillRect(QRectF(0, 0, w, h), accent_glow)
             p.restore()
 
         rim = QLinearGradient(0, 0, 0, h)
+        rim_scale = 1.0 if is_solid else min(1.0, max(0.48, base_a / 90.0))
         if self._highlighted:
             rim.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 230))
             rim.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 115))
@@ -486,13 +501,14 @@ class LiquidGlassFrame(QFrame):
                 rim.setColorAt(0.5, QColor(255, 255, 255, 48))
                 rim.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 95))
         elif is_light:
-            rim.setColorAt(0.0, QColor(255, 255, 255, 235))
-            rim.setColorAt(0.35, QColor(15, 23, 42, 48))
-            rim.setColorAt(1.0, QColor(15, 23, 42, 66))
+            rim.setColorAt(0.0, QColor(255, 255, 255, int(round(235 * rim_scale))))
+            rim.setColorAt(0.35, QColor(15, 23, 42, int(round(48 * rim_scale))))
+            rim.setColorAt(1.0, QColor(15, 23, 42, int(round(66 * rim_scale))))
         else:
-            rim.setColorAt(0.0, QColor(255, 255, 255, 118 if _ACTIVE_THEME.get("glass_sheen", True) else 56))
-            rim.setColorAt(0.35, QColor(255, 255, 255, 40))
-            rim.setColorAt(1.0, QColor(255, 255, 255, 24))
+            top_rim = 118 if _ACTIVE_THEME.get("glass_sheen", True) else 56
+            rim.setColorAt(0.0, QColor(255, 255, 255, int(round(top_rim * rim_scale))))
+            rim.setColorAt(0.35, QColor(255, 255, 255, int(round(40 * rim_scale))))
+            rim.setColorAt(1.0, QColor(255, 255, 255, int(round(24 * rim_scale))))
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(rim, 1.4 if is_solid else 1.15))
         p.drawPath(path)

@@ -409,6 +409,10 @@ class VesperSettingsDialog(QDialog):
         if self._widget_surface_style not in ("solid", "glass"):
             self._widget_surface_style = "glass"
         self._widget_bg_color = str(settings.get("widget_bg_color") or "")
+        wop = settings.get("widget_opacity", -1)
+        self._widget_opacity = int(wop) if isinstance(wop, int) and not isinstance(wop, bool) else -1
+        self._syncing_opacity = False
+        self._widget_op_sliders = []
         self._widget_tile_styles = copy.deepcopy(settings.get("widget_tile_styles") or {})
         self._dock_surface_style = str(settings.get("dock_surface_style") or "glass")
         if self._dock_surface_style not in ("solid", "glass"):
@@ -577,6 +581,7 @@ class VesperSettingsDialog(QDialog):
 
         self.select_page("umum")
         self._refresh_accent_preview()
+        self._sync_widget_opacity_controls()
         self._refresh_music_label()
         self._refresh_city_label()
         self._initializing = False
@@ -696,6 +701,89 @@ class VesperSettingsDialog(QDialog):
         row.addWidget(slider, 1)
         row.addWidget(val_lbl)
         return row, slider
+
+    def _effective_widget_opacity(self) -> int:
+        base = int(self._opacity_slider.value()) if hasattr(self, "_opacity_slider") else int(self._settings.get("glass_opacity", 196))
+        return base if self._widget_opacity < 0 else max(0, min(255, self._widget_opacity))
+
+    def _make_widget_opacity_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        lbl = QLabel("Transparansi Widget")
+        lbl.setFixedWidth(134)
+        lbl.setStyleSheet(f"background: transparent; border: none; color: {theme.t('text_secondary')}; font-size: 11.5px;")
+
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(0, 255)
+        eff = self._effective_widget_opacity()
+        slider.setValue(eff)
+        slider.setCursor(Qt.PointingHandCursor)
+        self._sliders.append(slider)
+
+        val_lbl = QLabel(f"{int(round(eff * 100 / 255))}%")
+        val_lbl.setFixedWidth(54)
+        val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        val_lbl.setStyleSheet(
+            f"background: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,18); border-radius: 6px; "
+            f"padding: 3px 6px; color: {theme.t('text_primary')}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;"
+        )
+
+        reset_btn = QPushButton("Otomatis")
+        reset_btn.setCursor(Qt.PointingHandCursor)
+        reset_btn.setFixedWidth(84)
+        reset_btn.setToolTip("Samakan transparansi widget dengan slider Kepadatan Kaca global")
+        reset_btn.setStyleSheet(
+            f"QPushButton {{ background: rgba(255, 255, 255, 10); color: {theme.t('text_primary')}; "
+            "border: 1px solid rgba(255, 255, 255, 22); border-radius: 7px; padding: 4px 8px; font-size: 10.5px; font-weight: 500; } "
+            "QPushButton:hover { background: rgba(255, 255, 255, 20); border-color: rgba(255, 255, 255, 44); } "
+            f"QPushButton:disabled {{ background: rgba(255, 255, 255, 5); color: {theme.t('text_muted')}; border-color: rgba(255, 255, 255, 12); }}"
+        )
+        slider.valueChanged.connect(self._on_widget_opacity_changed)
+        reset_btn.clicked.connect(self._reset_widget_opacity)
+        self._widget_op_sliders.append((slider, val_lbl, reset_btn))
+
+        row.addWidget(lbl)
+        row.addWidget(slider, 1)
+        row.addWidget(val_lbl)
+        row.addWidget(reset_btn)
+        return row
+
+    def _sync_widget_opacity_controls(self):
+        if self._syncing_opacity:
+            return
+        self._syncing_opacity = True
+        try:
+            eff = self._effective_widget_opacity()
+            pct = f"{int(round(eff * 100 / 255))}%"
+            custom = self._widget_opacity >= 0
+            for sl, vl, rbtn in self._widget_op_sliders:
+                sl.setValue(eff)
+                vl.setText(pct)
+                rbtn.setEnabled(custom)
+                rbtn.setText("Ikuti Global" if custom else "Otomatis")
+        finally:
+            self._syncing_opacity = False
+
+    def _on_global_opacity_changed(self, _val: int):
+        if self._syncing_opacity:
+            return
+        if self._widget_opacity < 0:
+            self._sync_widget_opacity_controls()
+
+    def _on_widget_opacity_changed(self, val: int):
+        if self._initializing or self._syncing_opacity:
+            return
+        self._widget_opacity = max(0, min(255, int(val)))
+        if self._widget_surface_style == "solid":
+            self._widget_surface_style = "glass"
+            self._refresh_studio_controls()
+        self._sync_widget_opacity_controls()
+        self._schedule_live_preview(immediate=False)
+
+    def _reset_widget_opacity(self):
+        self._widget_opacity = -1
+        self._sync_widget_opacity_controls()
+        self._schedule_live_preview(immediate=True)
 
     def _btn_css(self) -> str:
         return (
@@ -1097,12 +1185,14 @@ class VesperSettingsDialog(QDialog):
 
         op_row, self._opacity_slider = self._make_slider_row(
             "Kepadatan Kaca",
-            135,
-            250,
+            0,
+            255,
             self._settings.get("glass_opacity", 196),
             lambda v: f"{int(round(v * 100 / 255))}%",
         )
+        self._opacity_slider.valueChanged.connect(self._on_global_opacity_changed)
         col.addLayout(op_row)
+        col.addLayout(self._make_widget_opacity_row())
 
         rad_row, self._radius_slider = self._make_slider_row(
             "Kelengkungan Sudut",
@@ -1220,6 +1310,12 @@ class VesperSettingsDialog(QDialog):
             "dock_overlay_taskbar",
             "Timpa Posisi Taskbar di Dasar Layar",
             "Menempatkan dock Vesper tepat di area dasar monitor.",
+        )
+        self._add_toggle(
+            col,
+            "dock_dodge_windows",
+            "Sembunyi Otomatis Saat Aplikasi Menutupi Dock",
+            "Dock otomatis turun saat browser/aplikasi dibuka maksimal agar tidak menghalangi tampilan, lalu muncul saat kursor diarahkan ke tepi bawah layar.",
         )
         self._add_toggle(
             col,
@@ -1484,6 +1580,7 @@ class VesperSettingsDialog(QDialog):
         wf_row.addWidget(wpick, 1)
         wf_row.addWidget(wrst)
         col.addLayout(wf_row)
+        col.addLayout(self._make_widget_opacity_row())
 
         col.addWidget(self._make_hairline())
         col.addWidget(self._make_section_heading("Mode Tata Letak Widget"))
@@ -1964,6 +2061,8 @@ class VesperSettingsDialog(QDialog):
             wsurf = str(self._settings.get("widget_surface_style") or "glass")
             self._widget_surface_style = wsurf if wsurf in ("solid", "glass") else "glass"
             self._widget_bg_color = str(self._settings.get("widget_bg_color") or "")
+            wop = self._settings.get("widget_opacity", -1)
+            self._widget_opacity = int(wop) if isinstance(wop, int) and not isinstance(wop, bool) else -1
             self._widget_tile_styles = copy.deepcopy(self._settings.get("widget_tile_styles") or {})
             dsurf = str(self._settings.get("dock_surface_style") or "glass")
             self._dock_surface_style = dsurf if dsurf in ("solid", "glass") else "glass"
@@ -1979,6 +2078,7 @@ class VesperSettingsDialog(QDialog):
             self._ext_cal_color = str(self._settings.get("ext_cal_color") or "#2DD4BF")
 
             self._opacity_slider.setValue(int(self._settings.get("glass_opacity", 196)))
+            self._sync_widget_opacity_controls()
             self._radius_slider.setValue(int(self._settings.get("glass_radius", 18)))
             self._width_slider.setValue(int(self._settings.get("dock_width_percent", 100)))
             self._height_slider.setValue(int(self._settings.get("dock_height_px", 52)))
@@ -2098,6 +2198,7 @@ class VesperSettingsDialog(QDialog):
         self._custom_accent = pack["custom_accent"]
         self._widget_bg_color = pack["widget_bg_color"]
         self._widget_surface_style = pack["widget_surface_style"]
+        self._widget_opacity = -1
         self._widget_tile_styles = {}
         self._dock_bg_color = pack["dock_bg_color"]
         self._dock_surface_style = pack["dock_surface_style"]
@@ -2105,6 +2206,7 @@ class VesperSettingsDialog(QDialog):
         self._island_surface_style = pack["island_surface_style"]
         if "glass_opacity" in pack:
             self._opacity_slider.setValue(int(pack["glass_opacity"]))
+        self._sync_widget_opacity_controls()
         self._refresh_accent_preview()
         self._schedule_live_preview(immediate=True)
 
@@ -2150,9 +2252,11 @@ class VesperSettingsDialog(QDialog):
     def _sync_all_from_island(self):
         self._widget_bg_color = self._island_bg_color
         self._widget_surface_style = self._island_surface_style
+        self._widget_opacity = -1
         self._widget_tile_styles = {}
         self._dock_bg_color = self._island_bg_color
         self._dock_surface_style = self._island_surface_style
+        self._sync_widget_opacity_controls()
         self._refresh_studio_controls()
         self._schedule_live_preview(immediate=True)
 
@@ -2169,12 +2273,14 @@ class VesperSettingsDialog(QDialog):
         self._custom_accent = ""
         self._widget_bg_color = ""
         self._widget_surface_style = "glass"
+        self._widget_opacity = -1
         self._widget_tile_styles = {}
         self._dock_bg_color = ""
         self._dock_surface_style = "glass"
         self._island_bg_color = ""
         self._island_surface_style = "solid"
         self._opacity_slider.setValue(196)
+        self._sync_widget_opacity_controls()
         self._refresh_accent_preview()
         self._schedule_live_preview(immediate=True)
 
@@ -2591,6 +2697,7 @@ class VesperSettingsDialog(QDialog):
         self._settings["dock_bg_color"] = self._dock_bg_color
         self._settings["widget_layout_mode"] = self._widget_mode
         self._settings["glass_opacity"] = int(self._opacity_slider.value())
+        self._settings["widget_opacity"] = int(self._widget_opacity)
         self._settings["glass_radius"] = int(self._radius_slider.value())
         self._settings["dock_width_percent"] = int(self._width_slider.value())
         self._settings["dock_height_px"] = int(self._height_slider.value())

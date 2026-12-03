@@ -83,12 +83,29 @@ class MEMORYSTATUSEX(ctypes.Structure):
 
 class SYSTEM_POWER_STATUS(ctypes.Structure):
     _fields_ = [
-        ("ACLineStatus", ctypes.c_byte),
-        ("BatteryFlag", ctypes.c_byte),
-        ("BatteryLifePercent", ctypes.c_byte),
-        ("SystemStatusFlag", ctypes.c_byte),
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
         ("BatteryLifeTime", wintypes.DWORD),
         ("BatteryFullLifeTime", wintypes.DWORD),
+    ]
+
+
+class SYSTEM_BATTERY_STATE(ctypes.Structure):
+    _fields_ = [
+        ("AcOnLine", ctypes.c_ubyte),
+        ("BatteryPresent", ctypes.c_ubyte),
+        ("Charging", ctypes.c_ubyte),
+        ("Discharging", ctypes.c_ubyte),
+        ("Spare1", ctypes.c_ubyte * 3),
+        ("Tag", ctypes.c_ubyte),
+        ("MaxCapacity", wintypes.DWORD),
+        ("RemainingCapacity", wintypes.DWORD),
+        ("Rate", ctypes.c_long),
+        ("EstimatedTime", wintypes.DWORD),
+        ("DefaultAlert1", wintypes.DWORD),
+        ("DefaultAlert2", wintypes.DWORD),
     ]
 
 
@@ -1255,23 +1272,102 @@ def _is_snipping_window(hwnd, proc_low: str, class_low: str) -> bool:
     return False
 
 
-def is_screen_snipping_active(own_pid: int = 0) -> bool:
-    for cls in ("ScreenClippingHost", "Microsoft-Windows-SnipperToolbar", "Microsoft-Windows-SnipperCaptureForm"):
-        sh = user32.FindWindowW(cls, None)
-        if sh and bool(user32.IsWindowVisible(sh)):
-            return True
+def is_foreground_overlapping_rect(left: int, top: int, right: int, bottom: int, own_pid: int = 0) -> bool:
     hwnd = user32.GetForegroundWindow()
-    if not hwnd:
+    if not hwnd or user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
+        return False
+    if hwnd in (user32.GetDesktopWindow(), user32.GetShellWindow()):
         return False
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     if own_pid and pid.value == own_pid:
         return False
-    class_low = _get_hwnd_class_low(hwnd)
-    if "screenclipping" in class_low or "snippertoolbar" in class_low or "snippercapture" in class_low:
+    cls = _get_hwnd_class_low(hwnd)
+    if cls in ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "notifyiconoverflowwindow", "windows.ui.core.corewindow"):
+        return False
+    rect = wintypes.RECT()
+    got_rect = (dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0)
+    if not got_rect:
+        got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+    if not got_rect:
+        return False
+    return bool(rect.right > left and rect.left < right and rect.bottom > top and rect.top < bottom)
+
+
+WS_EX_TOPMOST = 0x00000008
+_CAPTURE_TOOL_PROCS = ("snippingtool", "screensketch", "screenclippinghost", "flameshot", "lightshot", "sharex")
+
+
+def get_screen_capture_mode(own_pid: int = 0) -> str:
+    for cls in ("ScreenClippingHost", "Microsoft-Windows-SnipperToolbar", "Microsoft-Windows-SnipperCaptureForm"):
+        sh = user32.FindWindowW(cls, None)
+        if sh and bool(user32.IsWindowVisible(sh)):
+            return "full"
+
+    fg_hwnd = user32.GetForegroundWindow()
+    result = [""]
+
+    def _cb(hwnd, _lp):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if own_pid and pid.value == own_pid:
+            return True
+
+        class_low = _get_hwnd_class_low(hwnd)
+        if "screenclipping" in class_low or "snippertoolbar" in class_low or "snippercapture" in class_low:
+            result[0] = "full"
+            return False
+
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        is_topmost = bool(ex_style & WS_EX_TOPMOST)
+        is_borderless = ((style & (WS_CAPTION | WS_THICKFRAME)) == 0)
+        is_fg = (hwnd == fg_hwnd)
+        if not (is_topmost or is_borderless or is_fg):
+            return True
+
+        proc_low, _ = _get_hwnd_proc_info(pid.value)
+        if proc_low not in _CAPTURE_TOOL_PROCS:
+            return True
+
+        if proc_low == "screenclippinghost":
+            result[0] = "full"
+            return False
+
+        rect = wintypes.RECT()
+        got_rect = (dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)) == 0)
+        if not got_rect:
+            got_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+        if not got_rect:
+            return True
+        win_w = rect.right - rect.left
+        win_h = rect.bottom - rect.top
+        if win_w < 40 or win_h < 20:
+            return True
+
+        mon = _get_window_monitor_rect(hwnd)
+        mon_w = max(1, mon.right - mon.left)
+        mon_h = max(1, mon.bottom - mon.top)
+        if is_borderless and win_w >= mon_w * 0.85 and win_h >= mon_h * 0.85:
+            result[0] = "full"
+            return False
+
+        if (is_topmost or is_borderless) and rect.top <= mon.top + 120 and win_h <= 170:
+            if is_fg:
+                result[0] = "full"
+                return False
+            if result[0] != "full":
+                result[0] = "top_bar"
         return True
-    proc_low, _ = _get_hwnd_proc_info(pid.value)
-    return _is_snipping_window(hwnd, proc_low, class_low)
+
+    user32.EnumWindows(ENUM_WINDOWS_PROC(_cb), 0)
+    return result[0]
+
+
+def is_screen_snipping_active(own_pid: int = 0) -> bool:
+    return bool(get_screen_capture_mode(own_pid))
 
 
 def get_active_window_info(own_pid: int):
@@ -1492,6 +1588,57 @@ class MIB_IFROW(ctypes.Structure):
 
 iphlpapi.GetIfTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.BOOL]
 iphlpapi.GetIfTable.restype = wintypes.DWORD
+
+
+_powrprof_dll = None
+
+
+def _get_powrprof():
+    global _powrprof_dll
+    if _powrprof_dll is None:
+        _powrprof_dll = ctypes.WinDLL("powrprof.dll")
+        _powrprof_dll.CallNtPowerInformation.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+        ]
+        _powrprof_dll.CallNtPowerInformation.restype = ctypes.c_long
+    return _powrprof_dll
+
+
+kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SYSTEM_POWER_STATUS)]
+kernel32.GetSystemPowerStatus.restype = ctypes.c_bool
+
+
+def read_battery_status():
+    try:
+        st = SYSTEM_BATTERY_STATE()
+        rc = _get_powrprof().CallNtPowerInformation(5, None, 0, ctypes.byref(st), ctypes.sizeof(st))
+        if rc == 0:
+            if not st.BatteryPresent:
+                return False, 100, True
+            if st.MaxCapacity > 0:
+                pct = int(round((float(st.RemainingCapacity) * 100.0) / float(st.MaxCapacity)))
+                pct = max(0, min(100, pct))
+                is_chg = bool(st.AcOnLine or st.Charging or (st.Rate > 0 and not st.Discharging))
+                return True, pct, is_chg
+    except Exception:
+        pass
+
+    try:
+        pwr = SYSTEM_POWER_STATUS()
+        if kernel32.GetSystemPowerStatus(ctypes.byref(pwr)):
+            no_batt = bool(pwr.BatteryFlag & 128) or pwr.BatteryLifePercent == 255
+            has_batt = not no_batt
+            pct = 100 if no_batt else max(0, min(100, int(pwr.BatteryLifePercent)))
+            is_chg = True if no_batt else bool(pwr.ACLineStatus == 1 or (pwr.BatteryFlag & 8))
+            return has_batt, pct, is_chg
+    except Exception:
+        pass
+
+    return False, 100, True
 
 
 def read_total_rx_bytes() -> int:

@@ -36,9 +36,9 @@ from win32_native import (
     MasterVolumeController,
     acquire_single_instance_mutex,
     focus_or_launch_app,
+    get_screen_capture_mode,
     get_vesper_autostart_enabled,
     get_windows_taskbar_autohide,
-    is_screen_snipping_active,
     list_open_taskbar_windows,
     prime_uwp_app_index,
     register_alt_space_hotkey,
@@ -63,17 +63,25 @@ class _MSG(ctypes.Structure):
 
 
 class _HotkeyEventFilter(QAbstractNativeEventFilter):
-    def __init__(self, hotkey_id: int, on_trigger):
+    WM_HOTKEY = 0x0312
+    WM_POWERBROADCAST = 0x0218
+    POWER_EVENTS = (0x0007, 0x000A, 0x0012)
+
+    def __init__(self, hotkey_id: int, on_trigger, on_power_event=None):
         super().__init__()
         self._id = hotkey_id
         self._cb = on_trigger
+        self._on_power_event = on_power_event
 
     def nativeEventFilter(self, event_type, message):
         if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = ctypes.cast(int(message), ctypes.POINTER(_MSG)).contents
-            if msg.message == 0x0312 and msg.wParam == self._id:
+            if msg.message == self.WM_HOTKEY and msg.wParam == self._id:
                 self._cb()
                 return True, 0
+            if msg.message == self.WM_POWERBROADCAST and msg.wParam in self.POWER_EVENTS:
+                if self._on_power_event is not None:
+                    self._on_power_event(int(msg.wParam))
         return False, 0
 
 
@@ -114,6 +122,8 @@ class VesperShell:
         self._tick_count = 0
         self._fullscreen_suppressed = False
         self._snip_suppressed = False
+        self._capture_bar_suppressed = False
+        self._last_widget_layout_mode = self._settings.get("widget_layout_mode", "snap")
         self._settings_dlg = None
         self._orig_win_tb_autohide = get_windows_taskbar_autohide()
         self._we_hid_win_tb = False
@@ -167,9 +177,14 @@ class VesperShell:
             on_color_picker=self.start_color_picker,
             on_screen_snip=self.start_screen_snip,
             on_toggle_widget_lock=self.toggle_widget_lock,
+            is_popover_active=self._is_dock_popover_active,
         )
 
-        self._hotkey_filter = _HotkeyEventFilter(0x564C, self.toggle_quick_search)
+        self._power_refresh_timer = QTimer()
+        self._power_refresh_timer.setSingleShot(True)
+        self._power_refresh_timer.timeout.connect(self._on_power_refresh)
+
+        self._hotkey_filter = _HotkeyEventFilter(0x564C, self.toggle_quick_search, on_power_event=self._handle_power_event)
         self._app.installNativeEventFilter(self._hotkey_filter)
         self._hotkey_hwnd = int(self._dock.winId())
         register_alt_space_hotkey(self._hotkey_hwnd, 0x564C)
@@ -200,6 +215,13 @@ class VesperShell:
         self._restart_after_exit = False
         self._update_thread = None
         self._tour_dlg = None
+        self._bound_screen = None
+        self._screen_sync_timer = QTimer()
+        self._screen_sync_timer.setSingleShot(True)
+        self._screen_sync_timer.timeout.connect(self._on_screen_metrics_changed)
+        self._app.primaryScreenChanged.connect(lambda _scr: self._bind_screen_signals(trigger=True))
+        self._bind_screen_signals(trigger=False)
+
         QTimer.singleShot(120, self._prime_initial_state)
         QTimer.singleShot(350, self._finish_startup_sync)
         QTimer.singleShot(900, self._maybe_start_onboarding_tour)
@@ -212,6 +234,15 @@ class VesperShell:
         gc.collect()
         trim_process_working_set()
 
+    def _is_dock_popover_active(self) -> bool:
+        return bool(
+            self._audio_hub.isVisible()
+            or self._clip_popover.isVisible()
+            or self._notes_popover.isVisible()
+            or self._quick_search.isVisible()
+            or (self._settings_dlg is not None and self._settings_dlg.isVisible())
+        )
+
     def _sync_widget_lock_ui(self):
         self._dock.refresh_widget_lock_state()
         self._sync_tray_checks()
@@ -220,11 +251,48 @@ class VesperShell:
         self._widgets.toggle_lock()
         self._sync_widget_lock_ui()
 
+    def _bind_screen_signals(self, trigger: bool = False):
+        scr = self._app.primaryScreen()
+        if scr is not None and scr is not self._bound_screen:
+            if self._bound_screen is not None:
+                for sig_name in ("geometryChanged", "availableGeometryChanged", "logicalDotsPerInchChanged"):
+                    try:
+                        getattr(self._bound_screen, sig_name).disconnect(self._schedule_screen_sync)
+                    except Exception:
+                        pass
+            self._bound_screen = scr
+            for sig_name in ("geometryChanged", "availableGeometryChanged", "logicalDotsPerInchChanged"):
+                try:
+                    getattr(scr, sig_name).connect(self._schedule_screen_sync)
+                except Exception:
+                    pass
+        if trigger:
+            self._schedule_screen_sync()
+
+    def _schedule_screen_sync(self, *_args):
+        self._screen_sync_timer.start(180)
+
+    def _on_screen_metrics_changed(self):
+        try:
+            self._island._position_top_center()
+            if self._island.isVisible() and not self._island_suppressed():
+                self._island.nudge_topmost()
+        except Exception:
+            pass
+        try:
+            self._dock.apply_dock_preferences()
+            if self._dock.isVisible() and not self._overlays_suppressed():
+                self._dock.nudge_topmost()
+        except Exception:
+            pass
+        try:
+            self._widgets.ensure_on_screen()
+        except Exception:
+            pass
+
     def _finish_startup_sync(self):
         self._sync_win_taskbar_autohide()
-        if self._dock.isVisible():
-            self._dock.reposition()
-            self._dock.nudge_topmost()
+        self._on_screen_metrics_changed()
 
     def _on_todo_changed(self, date_iso: str):
         self._check_todo_deadlines(force=False, only_if_urgent_date=date_iso)
@@ -352,6 +420,9 @@ class VesperShell:
     def _overlays_suppressed(self) -> bool:
         return self._snip_suppressed or (self._fullscreen_suppressed and self._settings.get("auto_hide_fullscreen", True))
 
+    def _island_suppressed(self) -> bool:
+        return self._overlays_suppressed() or self._capture_bar_suppressed
+
     def _hide_overlays_now(self):
         self._island.hide()
         self._dock.hide()
@@ -363,35 +434,74 @@ class VesperShell:
     def _restore_overlays(self):
         if self._overlays_suppressed():
             return
-        if self._settings.get("show_island", True):
+        if self._settings.get("show_island", True) and not self._capture_bar_suppressed:
             self._island.show()
         if self._settings.get("show_dock", True):
             self._dock.show()
         self._sync_win_taskbar_autohide()
 
     def _check_snip_overlay(self):
-        snip_now = is_screen_snipping_active(self._own_pid)
-        if snip_now and not self._snip_suppressed:
+        mode = get_screen_capture_mode(self._own_pid)
+        want_full = (mode == "full")
+        want_top_bar = (mode == "top_bar")
+
+        if want_full and not self._snip_suppressed:
             self._snip_suppressed = True
+            self._capture_bar_suppressed = False
             self._hide_overlays_now()
-        elif not snip_now and self._snip_suppressed:
+            return
+        if not want_full and self._snip_suppressed:
             self._snip_suppressed = False
+            self._capture_bar_suppressed = want_top_bar
             self._restore_overlays()
+            if want_top_bar:
+                self._island.hide()
+            return
+
+        if want_top_bar and not self._capture_bar_suppressed:
+            self._capture_bar_suppressed = True
+            self._island.hide()
+        elif not want_top_bar and self._capture_bar_suppressed:
+            self._capture_bar_suppressed = False
+            if self._settings.get("show_island", True) and not self._overlays_suppressed():
+                self._island.show()
 
     def _on_media_push(self):
         peak = self._volume.get_audio_peak()
         sessions, active_media = self._smtc.refresh(peak)
-        if self._island.isVisible() and not self._overlays_suppressed():
+        if self._island.isVisible() and not self._island_suppressed():
             self._island.update_media_push(sessions, active_media, peak)
         if self._widgets.isVisible() and self._last_snap is not None:
             self._widgets.update_snapshot(self._last_snap, active_media)
+
+    def _handle_power_event(self, wparam: int):
+        if wparam in (0x0007, 0x0012):
+            try:
+                self._volume.rebind()
+            except Exception:
+                pass
+        if not self._timer.isActive():
+            self._timer.start()
+        self._power_refresh_timer.start(180)
+        QTimer.singleShot(950, self._on_power_refresh)
+
+    def _on_power_refresh(self):
+        if not self._timer.isActive():
+            self._timer.start()
+        self._on_tick()
 
     def _on_tick(self):
         self._tick_count += 1
         snap = self._monitor.capture()
         self._last_snap = snap
-        peak = self._volume.get_audio_peak()
-        sessions, active_media = self._smtc.refresh(peak)
+        try:
+            peak = self._volume.get_audio_peak()
+        except Exception:
+            peak = 0.0
+        try:
+            sessions, active_media = self._smtc.refresh(peak)
+        except Exception:
+            sessions, active_media = [], None
 
         if self._settings.get("auto_hide_fullscreen", True):
             if snap.foreground_fullscreen and not self._fullscreen_suppressed:
@@ -406,23 +516,38 @@ class VesperShell:
         if self._tick_count % 3000 == 0:
             self._check_todo_deadlines(force=False)
 
-        wsnap = self._weather.get_snapshot()
-        if self._island.isVisible() and not self._overlays_suppressed():
-            self._island.update_snapshot(snap, sessions, active_media)
-            self._island.nudge_topmost()
+        try:
+            wsnap = self._weather.get_snapshot()
+        except Exception:
+            wsnap = None
+
+        if self._island.isVisible() and not self._island_suppressed():
+            try:
+                self._island.update_snapshot(snap, sessions, active_media)
+                self._island.nudge_topmost()
+            except Exception:
+                pass
         if self._widgets.isVisible():
-            self._widgets.update_snapshot(snap, active_media)
-            self._widgets.update_weather(wsnap)
-            if self._tick_count % 4 == 0:
-                self._widgets.update_external_events(self._ext_cal.get_events_map())
+            try:
+                self._widgets.update_snapshot(snap, active_media)
+                if wsnap is not None:
+                    self._widgets.update_weather(wsnap)
+                if self._tick_count % 4 == 0:
+                    self._widgets.update_external_events(self._ext_cal.get_events_map())
+            except Exception:
+                pass
         if self._dock.isVisible() and not self._overlays_suppressed():
-            self._dock.update_snapshot(snap, active_media)
-            self._dock.update_weather(wsnap)
-            self._dock.nudge_topmost()
-            if self._tick_count % 2 == 0:
-                self._dock.update_open_windows(list_open_taskbar_windows(self._own_pid))
-            if self._tick_count % 3 == 0:
-                self._dock.refresh_running_states()
+            try:
+                self._dock.update_snapshot(snap, active_media)
+                if wsnap is not None:
+                    self._dock.update_weather(wsnap)
+                self._dock.nudge_topmost()
+                if self._tick_count % 2 == 0:
+                    self._dock.update_open_windows(list_open_taskbar_windows(self._own_pid))
+                if self._tick_count % 3 == 0:
+                    self._dock.refresh_running_states()
+            except Exception:
+                pass
 
     def open_weather_picker(self):
         dlg = WeatherLocationDialog(str(self._settings.get("weather_city", "")))
@@ -549,7 +674,10 @@ class VesperShell:
         self._island.apply_theme()
         self._island.apply_preferences()
         self._widgets.apply_theme()
-        self._widgets._restore_all_layouts()
+        cur_wmode = self._settings.get("widget_layout_mode", "snap")
+        if cur_wmode != self._last_widget_layout_mode:
+            self._last_widget_layout_mode = cur_wmode
+            self._widgets._restore_all_layouts()
         self._widgets.apply_widget_visibility()
 
         w_sig = (
@@ -573,7 +701,7 @@ class VesperShell:
         self._dock.apply_theme()
         self._dock.apply_dock_preferences()
 
-        want_island = bool(self._settings.get("show_island", True)) and not self._overlays_suppressed()
+        want_island = bool(self._settings.get("show_island", True)) and not self._island_suppressed()
         want_dock = bool(self._settings.get("show_dock", True)) and not self._overlays_suppressed()
         want_widgets = bool(self._settings.get("show_widgets", True))
         if self._island.isVisible() != want_island:
@@ -721,6 +849,8 @@ class VesperShell:
 
     def shutdown(self):
         self._smtc.set_change_callback(None)
+        self._power_refresh_timer.stop()
+        self._screen_sync_timer.stop()
         self._timer.stop()
         self._fast_snip_timer.stop()
         self._restore_win_taskbar_if_needed()

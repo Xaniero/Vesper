@@ -7,10 +7,10 @@ from win32_native import (
     FILETIME,
     GpuUsageMonitor,
     MEMORYSTATUSEX,
-    SYSTEM_POWER_STATUS,
     get_active_window_info,
     get_system_drive_usage,
     kernel32,
+    read_battery_status,
     read_total_rx_bytes,
 )
 
@@ -18,8 +18,6 @@ kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(FILETIME), ctypes.POINTER(FIL
 kernel32.GetSystemTimes.restype = ctypes.c_bool
 kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
 kernel32.GlobalMemoryStatusEx.restype = ctypes.c_bool
-kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SYSTEM_POWER_STATUS)]
-kernel32.GetSystemPowerStatus.restype = ctypes.c_bool
 
 
 @dataclass
@@ -83,12 +81,7 @@ class SystemMonitor:
             snap.ram_total_gb = mem.ullTotalPhys / gb
             snap.ram_used_gb = (mem.ullTotalPhys - mem.ullAvailPhys) / gb
 
-        pwr = SYSTEM_POWER_STATUS()
-        if kernel32.GetSystemPowerStatus(ctypes.byref(pwr)):
-            no_batt = bool(pwr.BatteryFlag & 128) or pwr.BatteryLifePercent == 255
-            snap.has_battery = not no_batt
-            snap.battery_percent = 100 if no_batt else max(0, min(100, int(pwr.BatteryLifePercent)))
-            snap.is_charging = pwr.ACLineStatus == 1
+        snap.has_battery, snap.battery_percent, snap.is_charging = read_battery_status()
 
         now_ts = time.monotonic()
         cur_rx = read_total_rx_bytes()

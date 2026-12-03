@@ -2,8 +2,9 @@ from datetime import datetime
 import os
 import shlex
 import subprocess
+import time
 from PySide6.QtCore import QEasingCurve, QFileInfo, QParallelAnimationGroup, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -41,6 +42,7 @@ from win32_native import (
     get_windows_taskbar_height,
     hide_from_alt_tab,
     import_custom_icon_image,
+    is_foreground_overlapping_rect,
     list_open_taskbar_windows,
     list_running_process_names,
     load_custom_icon_pixmap,
@@ -289,6 +291,204 @@ class ClipboardPopoverWindow(QWidget):
             r.addWidget(del_btn)
             self._list_col.addWidget(card)
         self._list_col.addStretch(1)
+
+
+class DockToolsPopover(QWidget):
+    def __init__(self, dock_window):
+        super().__init__(None)
+        self._dock = dock_window
+        self._last_snap = None
+        self._last_weather = None
+
+        self.setWindowTitle("Vesper Quick Tools")
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(346)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._shell = theme.LiquidGlassFrame(self, alpha_offset=16, surface_role="dock")
+        outer.addWidget(self._shell)
+
+        col = QVBoxLayout(self._shell)
+        col.setContentsMargins(13, 12, 13, 12)
+        col.setSpacing(9)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self._title_lbl = QLabel("Quick Tools Vesper")
+        self._close_btn = QPushButton()
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setCursor(Qt.PointingHandCursor)
+        self._close_btn.clicked.connect(self.hide)
+        head.addWidget(self._title_lbl, 1)
+        head.addWidget(self._close_btn)
+        col.addLayout(head)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        self._weather_btn = QPushButton(" --°")
+        self._weather_btn.setFixedHeight(30)
+        self._weather_btn.setCursor(Qt.PointingHandCursor)
+        self._weather_btn.setToolTip("Klik untuk pilih daerah cuaca")
+        self._weather_btn.clicked.connect(lambda: self._run_action(self._dock._on_pick_weather))
+
+        self._sys_btn = QPushButton("CPU 0%  |  RAM 0%")
+        self._sys_btn.setFixedHeight(30)
+        self._sys_btn.setCursor(Qt.PointingHandCursor)
+        self._sys_btn.setToolTip("Klik untuk membuka Task Manager")
+        self._sys_btn.clicked.connect(lambda: self._run_action(self._dock._open_task_manager))
+
+        status_row.addWidget(self._weather_btn)
+        status_row.addWidget(self._sys_btn, 1)
+        col.addLayout(status_row)
+
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self._action_btns = {}
+        actions = (
+            ("search", "Quick Search", "search", lambda: self._dock._on_open_search() if self._dock._on_open_search else None),
+            ("notes", "Quick Notes", "notes", lambda: self._dock._on_open_notes() if self._dock._on_open_notes else None),
+            ("picker", "Color Picker", "eyedropper", lambda: self._dock._on_color_picker() if self._dock._on_color_picker else None),
+            ("snip", "Tangkap Layar", "camera", lambda: self._dock._on_screen_snip() if self._dock._on_screen_snip else None),
+            ("clip", "Clipboard (0)", "clipboard", self._dock._on_open_clipboard),
+            ("audio", "Audio Hub", "headset", self._dock._on_open_audio_hub),
+            ("widgets", "Glass Widgets", "widgets", lambda: (self._dock._on_toggle_widgets(), self._dock.refresh_running_states())),
+            ("lock", "Kunci Widget", "unlock", self._dock._handle_toggle_widget_lock),
+        )
+        for idx, (key, label, icon_kind, cb) in enumerate(actions):
+            btn = QPushButton(f"  {label}")
+            btn.setFixedHeight(36)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setProperty("iconKind", icon_kind)
+            btn.clicked.connect(lambda checked=False, fn=cb: self._run_action(fn))
+            self._action_btns[key] = btn
+            grid.addWidget(btn, idx // 2, idx % 2)
+        col.addLayout(grid)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(6)
+        self._island_btn = QPushButton("  Dynamic Island")
+        self._island_btn.setFixedHeight(30)
+        self._island_btn.setCursor(Qt.PointingHandCursor)
+        self._island_btn.clicked.connect(lambda: self._run_action(self._dock._on_toggle_island))
+
+        self._settings_btn = QPushButton("  Pengaturan")
+        self._settings_btn.setFixedHeight(30)
+        self._settings_btn.setCursor(Qt.PointingHandCursor)
+        self._settings_btn.clicked.connect(lambda: self._run_action(self._dock._on_open_settings))
+
+        foot.addWidget(self._island_btn, 1)
+        foot.addWidget(self._settings_btn, 1)
+        col.addLayout(foot)
+
+        self.apply_theme()
+
+    def _run_action(self, cb):
+        self.hide()
+        if callable(cb):
+            QTimer.singleShot(25, cb)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        hide_from_alt_tab(int(self.winId()))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.ActivationChange and not self.isActiveWindow():
+            self.hide()
+
+    def update_status(self, snap=None, wsnap=None):
+        if snap is not None:
+            self._last_snap = snap
+        if wsnap is not None:
+            self._last_weather = wsnap
+        if self._last_weather and self._last_weather.ready:
+            city_short = (self._last_weather.city or "Cuaca")[:11]
+            self._weather_btn.setText(f" {self._last_weather.temp_c:.0f}° {city_short}")
+            self._weather_btn.setIcon(QIcon(theme.draw_vector_icon(self._last_weather.icon_kind, 13, theme.role_t("dock", "accent_text"))))
+        else:
+            self._weather_btn.setText(" Cuaca")
+            self._weather_btn.setIcon(QIcon(theme.draw_vector_icon("cloud", 13, theme.role_t("dock", "accent_text"))))
+        if self._last_snap is not None:
+            s = self._last_snap
+            batt_txt = f"  |  Bat {s.battery_percent}%" if s.has_battery else ""
+            self._sys_btn.setText(f"CPU {s.cpu_percent:.0f}%  |  RAM {s.ram_percent:.0f}%{batt_txt}")
+
+    def refresh_dynamic_labels(self):
+        clip_n = len(self._dock._clipboard.items())
+        self._action_btns["clip"].setText(f"  Clipboard ({clip_n})")
+        w_vis = bool(self._dock._is_widgets_visible())
+        self._action_btns["widgets"].setText("  Widgets: Aktif" if w_vis else "  Widgets: Mati")
+        mode = self._dock._settings.get("widget_layout_mode", "snap")
+        locked = (mode == "locked") or bool(self._dock._settings.get("widgets_locked", False))
+        self._action_btns["lock"].setText("  Widget Terkunci" if locked else "  Kunci Widget")
+        self._action_btns["lock"].setProperty("iconKind", "lock" if locked else "unlock")
+        self.apply_theme()
+
+    def apply_theme(self):
+        acc = theme.t("accent")
+        acc_txt = theme.role_t("dock", "accent_text")
+        tp = theme.role_t("dock", "text_primary")
+        ts = theme.role_t("dock", "text_secondary")
+        cbg = theme.role_t("dock", "chip_bg")
+        chov = theme.role_t("dock", "chip_hover")
+        cbdr = theme.role_t("dock", "chip_border")
+
+        self._shell.update()
+        self._title_lbl.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 12.5px; font-weight: 700;")
+        self._close_btn.setIcon(QIcon(theme.draw_vector_icon("close", 10, ts)))
+        self._close_btn.setStyleSheet(f"QPushButton {{ background: {cbg}; border: none; border-radius: 11px; }} QPushButton:hover {{ background: {chov}; }}")
+
+        chip_css = (
+            f"QPushButton {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 8px; padding: 0 8px; "
+            f"color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10px; font-weight: 600; }} "
+            f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(30)}; }}"
+        )
+        self._weather_btn.setStyleSheet(chip_css)
+        self._sys_btn.setStyleSheet(chip_css)
+
+        action_css = (
+            f"QPushButton {{ text-align: left; padding: 0 10px; background: {cbg}; border: 1px solid {cbdr}; "
+            f"border-radius: 9px; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 600; }} "
+            f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(36)}; }}"
+        )
+        for key, btn in self._action_btns.items():
+            ico_kind = btn.property("iconKind") or "bolt"
+            ico_col = acc_txt if key in ("audio", "widgets") else (theme.t("warn") if (key == "lock" and ico_kind == "lock") else tp)
+            btn.setIcon(QIcon(theme.draw_vector_icon(ico_kind, 14, ico_col)))
+            btn.setIconSize(QSize(14, 14))
+            btn.setStyleSheet(action_css)
+
+        foot_css = (
+            f"QPushButton {{ text-align: center; padding: 0 8px; background: {cbg}; border: 1px solid {cbdr}; "
+            f"border-radius: 8px; color: {ts}; font-family: '{theme.FONT_UI}'; font-size: 10.5px; font-weight: 600; }} "
+            f"QPushButton:hover {{ border-color: {acc}; color: {tp}; background: {chov}; }}"
+        )
+        self._island_btn.setIcon(QIcon(theme.draw_vector_icon("swap", 12, acc_txt)))
+        self._settings_btn.setIcon(QIcon(theme.draw_vector_icon("settings", 12, ts)))
+        self._island_btn.setStyleSheet(foot_css)
+        self._settings_btn.setStyleSheet(foot_css)
+        self.update_status()
+
+    def popup_above_button(self, anchor_btn: QPushButton = None):
+        self.refresh_dynamic_labels()
+        self.adjustSize()
+        screen = QApplication.primaryScreen()
+        if screen:
+            full = screen.geometry()
+            if anchor_btn is not None and anchor_btn.isVisible():
+                g = anchor_btn.mapToGlobal(QPoint(anchor_btn.width() // 2, 0))
+                x = g.x() - self.width() // 2
+            else:
+                x = full.x() + (full.width() - self.width()) // 2
+            x = max(full.x() + 12, min(full.x() + full.width() - self.width() - 12, x))
+            dock_h = max(56, self._dock.height() + 14)
+            y = max(full.y() + 12, full.y() + full.height() - self.height() - dock_h)
+            animate_slide_up(self, x, y)
+        else:
+            self.show()
+            self.activateWindow()
 
 
 class AppPickerDialog(QDialog):
@@ -603,12 +803,14 @@ class TelemetryPill(QFrame):
         super().__init__()
         self._on_click = on_click
         self._last_pct = 0.0
+        self._compact = False
         self.setFixedSize(68, 34)
         self.setCursor(Qt.PointingHandCursor)
 
         col = QVBoxLayout(self)
         col.setContentsMargins(6, 4, 6, 4)
         col.setSpacing(3)
+        self._col = col
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -629,6 +831,15 @@ class TelemetryPill(QFrame):
         col.addWidget(track)
         self.apply_theme()
 
+    def set_compact(self, compact: bool):
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self.setFixedSize(56 if compact else 68, 34)
+        self._col.setContentsMargins(4 if compact else 6, 4, 4 if compact else 6, 4)
+        self.apply_theme()
+
     def apply_theme(self):
         cbg = theme.role_t("dock", "chip_bg")
         cbdr = theme.role_t("dock", "chip_border")
@@ -638,8 +849,10 @@ class TelemetryPill(QFrame):
             f"QFrame {{ background: {cbg}; border: 1px solid {cbdr}; border-radius: 9px; }} "
             f"QFrame:hover {{ background: {theme.accent_rgba(28)}; border-color: {theme.accent_rgba(135)}; }}"
         )
-        self._lbl.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_UI}'; font-size: 8.5px; font-weight: 700;")
-        self._val.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10px; font-weight: 700;")
+        lbl_px = "7.5px" if self._compact else "8.5px"
+        val_px = "9px" if self._compact else "10px"
+        self._lbl.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_UI}'; font-size: {lbl_px}; font-weight: 700;")
+        self._val.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: {val_px}; font-weight: 700;")
         self.set_metric(self._last_pct)
 
     def mouseReleaseEvent(self, event):
@@ -651,7 +864,8 @@ class TelemetryPill(QFrame):
         self._last_pct = pct
         self._val.setText(f"{pct:.0f}%")
         color = theme.t("danger") if pct >= 85 else (theme.t("warn") if pct >= 65 else theme.t("accent"))
-        self._fill.setFixedWidth(max(2, int(round(54.0 * pct / 100.0))))
+        track_span = float(max(24, self.width() - (10 if self._compact else 14)))
+        self._fill.setFixedWidth(max(2, int(round(track_span * pct / 100.0))))
         self._fill.setStyleSheet(f"border: none; background: {color}; border-radius: 1px;")
         if tooltip:
             self.setToolTip(tooltip)
@@ -707,11 +921,20 @@ class MiniRingTile(QPushButton):
 class SleekClockPill(QPushButton):
     def __init__(self, on_click):
         super().__init__()
+        self._compact = False
         self.setFixedSize(114, 34)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Jam & Tanggal (klik: Pengaturan & Tema Vesper)")
         self.clicked.connect(on_click)
         self.apply_theme()
+
+    def set_compact(self, compact: bool):
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self.setFixedSize(96 if compact else 114, 34)
+        self.update()
 
     def apply_theme(self):
         cbg = theme.role_t("dock", "chip_bg")
@@ -728,31 +951,35 @@ class SleekClockPill(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
 
+        compact = self._compact
         p.setPen(QColor(theme.role_t("dock", "text_primary")))
         f_time = p.font()
         f_time.setFamily(theme.FONT_MONO)
-        f_time.setPointSize(10.5)
+        f_time.setPointSize(9 if compact else 10.5)
         f_time.setBold(True)
         p.setFont(f_time)
-        p.drawText(QRectF(5, 0, 56, 34), Qt.AlignCenter, now.strftime("%H:%M"))
+        p.drawText(QRectF(4, 0, 46 if compact else 56, 34), Qt.AlignCenter, now.strftime("%H:%M"))
 
+        div_x = 52 if compact else 63
         p.setPen(QPen(QColor(*theme.role_t("dock", "divider_rgba")), 1.0))
-        p.drawLine(63, 8, 63, 26)
+        p.drawLine(div_x, 8, div_x, 26)
 
+        date_x = 54 if compact else 66
+        date_w = 39 if compact else 44
         p.setPen(QColor(theme.role_t("dock", "accent_text")))
         f_day = p.font()
         f_day.setFamily(theme.FONT_UI)
-        f_day.setPointSize(7)
+        f_day.setPointSize(6.5 if compact else 7)
         f_day.setBold(True)
         p.setFont(f_day)
-        p.drawText(QRectF(66, 4, 44, 13), Qt.AlignCenter, now.strftime("%a").upper())
+        p.drawText(QRectF(date_x, 4, date_w, 13), Qt.AlignCenter, now.strftime("%a").upper())
 
         p.setPen(QColor(theme.role_t("dock", "text_secondary")))
         f_date = p.font()
         f_date.setFamily(theme.FONT_UI)
-        f_date.setPointSize(7)
+        f_date.setPointSize(6.5 if compact else 7)
         p.setFont(f_date)
-        p.drawText(QRectF(66, 17, 44, 13), Qt.AlignCenter, now.strftime("%d %b"))
+        p.drawText(QRectF(date_x, 17, date_w, 13), Qt.AlignCenter, now.strftime("%d %b"))
         p.end()
 
 
@@ -793,6 +1020,7 @@ class FloatingDockWindow(QWidget):
         on_color_picker=None,
         on_screen_snip=None,
         on_toggle_widget_lock=None,
+        is_popover_active=None,
     ):
         super().__init__(None)
         self._settings = settings
@@ -812,6 +1040,17 @@ class FloatingDockWindow(QWidget):
         self._on_color_picker = on_color_picker
         self._on_screen_snip = on_screen_snip
         self._on_toggle_widget_lock = on_toggle_widget_lock
+        self._is_popover_active = is_popover_active
+        self._own_pid = os.getpid()
+        self._dodged = False
+        self._dodge_revealed_at = 0.0
+        self._drop_hover = False
+        self._menu_open = False
+        self._shown_pos = QPoint(0, 0)
+        self._hidden_pos = QPoint(0, 0)
+        self._dodge_anim = None
+        self._density_tier = "full"
+        self._max_running_visible = MAX_RUNNING_APPS_VISIBLE
         self._icon_provider = QFileIconProvider()
         self._running_ticks = []
         self._widgets_tick = None
@@ -835,16 +1074,19 @@ class FloatingDockWindow(QWidget):
         bar = QHBoxLayout(self._pill)
         bar.setContentsMargins(10, 2, 10, 2)
         bar.setSpacing(10)
+        self._bar_layout = bar
 
         self._left_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=10, surface_role="dock")
         lp_lay = QHBoxLayout(self._left_pill)
         lp_lay.setContentsMargins(8, 3, 8, 3)
         lp_lay.addWidget(self._build_left_zone())
+        self._left_pill_layout = lp_lay
 
         self._center_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=12, surface_role="dock")
         cp_lay = QHBoxLayout(self._center_pill)
         cp_lay.setContentsMargins(9, 2, 9, 2)
         cp_lay.setSpacing(5)
+        self._center_pill_layout = cp_lay
 
         self._capsule_brand_btn = self._make_styled_tile(
             theme.make_vesper_icon(34),
@@ -891,6 +1133,16 @@ class FloatingDockWindow(QWidget):
 
         self._capsule_right_sep = self._make_separator()
         self._capsule_right_sep.hide()
+        self._capsule_tools_btn = self._make_styled_tile(
+            QIcon(theme.draw_vector_icon("bolt", 15, theme.t("accent"))),
+            "Quick Tools Vesper (Search, Notes, Color Picker, Snip, Clipboard, Audio, Widgets & Sistem)",
+            "background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,26); border-radius: 9px;",
+            lambda: self._toggle_tools_popover(self._capsule_tools_btn),
+            icon_size=15,
+            btn_size=34,
+        )
+        self._capsule_tools_wrap = self._wrap_with_tick(self._capsule_tools_btn, None)
+        self._capsule_tools_wrap.hide()
         self._capsule_quit_btn = self._make_styled_tile(
             QIcon(theme.draw_vector_icon("power", 14, theme.t("danger"))),
             "Keluar Vesper",
@@ -910,12 +1162,14 @@ class FloatingDockWindow(QWidget):
         cp_lay.addWidget(self._running_toggle_btn)
         cp_lay.addWidget(self._running_host)
         cp_lay.addWidget(self._capsule_right_sep)
+        cp_lay.addWidget(self._capsule_tools_wrap)
         cp_lay.addWidget(self._capsule_quit_wrap)
 
         self._right_pill = theme.LiquidGlassFrame(self._pill, alpha_offset=10, surface_role="dock")
         rp_lay = QHBoxLayout(self._right_pill)
         rp_lay.setContentsMargins(8, 3, 8, 3)
         rp_lay.addWidget(self._build_right_zone())
+        self._right_pill_layout = rp_lay
 
         bar.addWidget(self._left_pill, 0, Qt.AlignVCenter)
         bar.addStretch(1)
@@ -924,8 +1178,13 @@ class FloatingDockWindow(QWidget):
         bar.addWidget(self._right_pill, 0, Qt.AlignVCenter)
 
         outer.addWidget(self._pill)
+        self._tools_popover = DockToolsPopover(self)
         self._clipboard.subscribe(self._refresh_clipboard_badge)
-        self.apply_theme()
+        self._dodge_timer = QTimer(self)
+        self._dodge_timer.setInterval(95)
+        self._dodge_timer.timeout.connect(self._update_dodge_state)
+        self._dodge_timer.start()
+        self.apply_theme(rebuild=False)
         self.apply_dock_preferences()
 
     def _open_task_manager(self):
@@ -942,6 +1201,7 @@ class FloatingDockWindow(QWidget):
         row = QHBoxLayout(box)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(5)
+        self._left_zone_row = row
 
         self._brand_btn = self._make_styled_tile(
             theme.make_vesper_icon(34),
@@ -954,7 +1214,7 @@ class FloatingDockWindow(QWidget):
         self._clock_pill = SleekClockPill(self._on_open_settings)
         self._weather_pill = QPushButton(" --°")
         self._weather_pill.setFixedHeight(34)
-        self._weather_pill.setMinimumWidth(62)
+        self._weather_pill.setMinimumWidth(58)
         self._weather_pill.setCursor(Qt.PointingHandCursor)
         self._weather_pill.setToolTip("Cuaca lokal (klik untuk pilih daerah)")
         self._weather_pill.clicked.connect(lambda: self._on_pick_weather())
@@ -981,6 +1241,7 @@ class FloatingDockWindow(QWidget):
         row = QHBoxLayout(box)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(5)
+        self._right_zone_row = row
 
         self._search_btn = self._make_styled_tile(
             QIcon(theme.draw_vector_icon("search", 15, theme.t("text_primary"))),
@@ -1062,6 +1323,17 @@ class FloatingDockWindow(QWidget):
             btn_size=34,
         )
 
+        self._more_tools_btn = self._make_styled_tile(
+            QIcon(theme.draw_vector_icon("bolt", 15, theme.t("accent"))),
+            "Quick Tools Vesper (Notes, Color Picker, Snip, Sistem & lainnya)",
+            "background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,26); border-radius: 9px;",
+            lambda: self._toggle_tools_popover(self._more_tools_btn),
+            icon_size=15,
+            btn_size=34,
+        )
+        self._more_tools_btn.hide()
+
+        row.addWidget(self._more_tools_btn)
         row.addWidget(self._search_btn)
         row.addWidget(self._notes_btn)
         row.addWidget(self._color_picker_btn)
@@ -1073,7 +1345,7 @@ class FloatingDockWindow(QWidget):
         row.addWidget(self._quit_btn)
         return box
 
-    def apply_theme(self):
+    def apply_theme(self, rebuild: bool = True):
         acc = theme.t("accent")
         acc_txt = theme.role_t("dock", "accent_text")
         tp = theme.role_t("dock", "text_primary")
@@ -1104,6 +1376,16 @@ class FloatingDockWindow(QWidget):
             f"QPushButton {{ background: {theme.accent_rgba(22)}; border: 1px solid {theme.accent_rgba(78)}; border-radius: 9px; }} "
             f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(44)}; }}"
         )
+        tools_ico = QIcon(theme.draw_vector_icon("bolt", 15, acc_txt))
+        tools_css = (
+            f"QPushButton {{ background: {theme.accent_rgba(22)}; border: 1px solid {theme.accent_rgba(78)}; border-radius: 9px; }} "
+            f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(44)}; }}"
+        )
+        for tb in (self._capsule_tools_btn, self._more_tools_btn):
+            tb.setIcon(tools_ico)
+            tb.setStyleSheet(tools_css)
+        if hasattr(self, "_tools_popover"):
+            self._tools_popover.apply_theme()
         for btn, kind in (
             (self._search_btn, "search"),
             (self._notes_btn, "notes"),
@@ -1119,9 +1401,10 @@ class FloatingDockWindow(QWidget):
         self._capsule_quit_btn.setIcon(power_ico)
         self._refresh_clipboard_badge()
         self._set_dock_border(highlighted=False)
-        self.rebuild_items()
-        self._last_open_sig = None
-        self.update_open_windows(self._open_windows)
+        if rebuild:
+            self.rebuild_items()
+            self._last_open_sig = None
+            self.update_open_windows(self._open_windows)
 
     def _refresh_clipboard_badge(self):
         count = len(self._clipboard.items())
@@ -1147,26 +1430,68 @@ class FloatingDockWindow(QWidget):
         self._last_open_sig = None
         self.update_open_windows(self._open_windows)
 
-    def apply_dock_preferences(self):
+    def _compute_density_tier(self, target_w: int) -> str:
+        if target_w >= 1480:
+            return "full"
+        if target_w >= 1180:
+            return "compact"
+        return "tight"
+
+    def _apply_responsive_layout(self, target_w: int):
+        tier = self._compute_density_tier(target_w)
+        self._density_tier = tier
+        is_compact = (tier != "full")
+        is_tight = (tier == "tight")
+
+        self._max_running_visible = 8 if tier == "full" else (3 if tier == "compact" else 2)
+        self._clock_pill.set_compact(is_compact)
+        for tp in (self._cpu_pill, self._gpu_pill, self._ram_pill):
+            tp.set_compact(is_compact)
+
+        bar_pad = 6 if is_compact else 10
+        bar_sp = 6 if is_compact else 10
+        inner_sp = 3 if is_compact else 5
+        pill_pad = 6 if is_compact else 8
+        self._bar_layout.setContentsMargins(bar_pad, 2, bar_pad, 2)
+        self._bar_layout.setSpacing(bar_sp)
+        self._left_pill_layout.setContentsMargins(pill_pad, 3, pill_pad, 3)
+        self._right_pill_layout.setContentsMargins(pill_pad, 3, pill_pad, 3)
+        self._center_pill_layout.setContentsMargins(pill_pad, 2, pill_pad, 2)
+        self._center_pill_layout.setSpacing(inner_sp)
+        self._left_zone_row.setSpacing(inner_sp)
+        self._right_zone_row.setSpacing(inner_sp)
+        self._center_row.setSpacing(inner_sp)
+        self._running_row.setSpacing(inner_sp)
+
         self._clock_pill.setVisible(self._settings.get("dock_show_clock", True))
-        self._weather_pill.setVisible(self._settings.get("dock_show_weather", True) and self._settings.get("weather_enabled", True))
+        self._weather_pill.setVisible(
+            (not is_tight)
+            and self._settings.get("dock_show_weather", True)
+            and self._settings.get("weather_enabled", True)
+        )
         self._mini_ring.setVisible(self._settings.get("dock_show_battery", True))
-        show_cpu = self._settings.get("dock_show_cpu", True)
-        show_gpu = self._settings.get("dock_show_gpu", True)
-        show_ram = self._settings.get("dock_show_ram", True)
+        show_cpu = (not is_tight) and self._settings.get("dock_show_cpu", True)
+        show_gpu = (not is_compact) and self._settings.get("dock_show_gpu", True)
+        show_ram = (not is_compact) and self._settings.get("dock_show_ram", True)
         self._cpu_pill.setVisible(show_cpu)
         self._gpu_pill.setVisible(show_gpu)
         self._ram_pill.setVisible(show_ram)
         self._tel_sep.setVisible(show_cpu or show_gpu or show_ram)
+
+        self._more_tools_btn.setVisible(is_compact)
         self._search_btn.setVisible(self._settings.get("dock_show_search", True))
-        self._notes_btn.setVisible(self._settings.get("dock_show_notes", True))
-        self._color_picker_btn.setVisible(self._settings.get("dock_show_color_picker", True))
-        self._snip_btn.setVisible(self._settings.get("dock_show_snip", True))
+        self._notes_btn.setVisible((not is_compact) and self._settings.get("dock_show_notes", True))
+        self._color_picker_btn.setVisible((not is_compact) and self._settings.get("dock_show_color_picker", True))
+        self._snip_btn.setVisible((not is_tight) and self._settings.get("dock_show_snip", True))
         self._clip_btn.setVisible(self._settings.get("dock_show_clipboard", True))
         self._audio_btn.setVisible(self._settings.get("dock_show_audio_hub", True))
-        self._lock_widgets_btn.setVisible(self._settings.get("dock_show_widget_lock", True))
-        self.refresh_widget_lock_state()
+        self._lock_widgets_btn.setVisible((not is_tight) and self._settings.get("dock_show_widget_lock", True))
+
+    def apply_dock_preferences(self):
         self.reposition()
+        self.refresh_widget_lock_state()
+        if not self._settings.get("dock_dodge_windows", True) and self._dodged:
+            self._set_dock_dodged(False, animate=True)
         self.rebuild_items()
         self._last_open_sig = None
         self.update_open_windows(self._open_windows)
@@ -1190,6 +1515,7 @@ class FloatingDockWindow(QWidget):
         self._capsule_lock_wrap.setVisible(is_capsule and bool(self._settings.get("dock_show_widget_lock", True)))
         self._capsule_left_sep.setVisible(is_capsule)
         self._capsule_right_sep.setVisible(is_capsule)
+        self._capsule_tools_wrap.setVisible(is_capsule)
         self._capsule_quit_wrap.setVisible(is_capsule)
         self._left_pill.set_transparent_mode(not is_pills)
         self._right_pill.set_transparent_mode(not is_pills)
@@ -1203,7 +1529,7 @@ class FloatingDockWindow(QWidget):
         set_window_no_activate(int(self.winId()))
         self.reposition()
         self.nudge_topmost()
-        if self._settings.get("ui_animations", True):
+        if not self._dodged and self._settings.get("ui_animations", True):
             self._animate_entrance()
 
     def _animate_entrance(self):
@@ -1222,8 +1548,107 @@ class FloatingDockWindow(QWidget):
         p_anim.start()
 
     def nudge_topmost(self):
-        if self.isVisible() and self._settings.get("dock_overlay_taskbar", True):
+        if self.isVisible() and not self._dodged and self._settings.get("dock_overlay_taskbar", True):
             raise_window_topmost(int(self.winId()))
+
+    def _visible_dock_rect_px(self):
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return None
+        full = screen.geometry()
+        dpr = screen.devicePixelRatio() or 1.0
+        style = self._settings.get("dock_style", "pills")
+        sx, sy = self._shown_pos.x(), self._shown_pos.y()
+        if style == "capsule" and self._center_pill.width() > 20:
+            cgeo = self._center_pill.geometry()
+            lx = sx + cgeo.x()
+            lw = cgeo.width()
+        else:
+            lx = sx
+            lw = self.width()
+        ly = sy
+        lh = self.height()
+        left = int(round(full.x() + (lx - full.x()) * dpr))
+        top = int(round(full.y() + (ly - full.y()) * dpr))
+        right = int(round(full.x() + (lx + lw - full.x()) * dpr))
+        bottom = int(round(full.y() + (ly + lh - full.y()) * dpr))
+        return left, top, right, bottom
+
+    def _set_dock_dodged(self, dodged: bool, animate: bool = True):
+        dodged = bool(dodged)
+        if dodged == self._dodged:
+            return
+        self._dodged = dodged
+        if not dodged:
+            self._dodge_revealed_at = time.monotonic()
+        target = self._hidden_pos if dodged else self._shown_pos
+        if self._dodge_anim is not None:
+            self._dodge_anim.stop()
+        if animate and self._settings.get("ui_animations", True):
+            anim = QPropertyAnimation(self, b"pos", self)
+            anim.setDuration(170)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.setStartValue(self.pos())
+            anim.setEndValue(target)
+            self._dodge_anim = anim
+            anim.start()
+        else:
+            self.move(target)
+        if not dodged:
+            self.nudge_topmost()
+
+    def _toggle_tools_popover(self, anchor_btn: QPushButton = None):
+        if self._tools_popover.isVisible():
+            self._tools_popover.hide()
+        else:
+            self._tools_popover.popup_above_button(anchor_btn)
+
+    def closeEvent(self, event):
+        if hasattr(self, "_tools_popover"):
+            self._tools_popover.close()
+        super().closeEvent(event)
+
+    def _update_dodge_state(self):
+        if not self.isVisible():
+            return
+        if not self._settings.get("dock_dodge_windows", True):
+            if self._dodged:
+                self._set_dock_dodged(False, animate=True)
+            return
+        if (
+            self._drop_hover
+            or self._menu_open
+            or self._tools_popover.isVisible()
+            or QApplication.activePopupWidget() is not None
+            or (callable(self._is_popover_active) and self._is_popover_active())
+        ):
+            if self._dodged:
+                self._set_dock_dodged(False, animate=True)
+            return
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        full = screen.geometry()
+        cur = QCursor.pos()
+        in_screen_x = (full.x() <= cur.x() <= full.x() + full.width())
+        at_bottom_edge = in_screen_x and (cur.y() >= full.y() + full.height() - 6)
+        hovering_dock = (
+            (self._shown_pos.x() - 24) <= cur.x() <= (self._shown_pos.x() + self.width() + 24)
+            and cur.y() >= (self._shown_pos.y() - 18)
+        )
+        if self._dodged:
+            if at_bottom_edge:
+                self._set_dock_dodged(False, animate=True)
+                return
+            rect_px = self._visible_dock_rect_px()
+            if rect_px and not is_foreground_overlapping_rect(*rect_px, own_pid=self._own_pid):
+                self._set_dock_dodged(False, animate=True)
+        else:
+            if hovering_dock or at_bottom_edge or (time.monotonic() - self._dodge_revealed_at) < 0.50:
+                return
+            rect_px = self._visible_dock_rect_px()
+            if rect_px and is_foreground_overlapping_rect(*rect_px, own_pid=self._own_pid):
+                self._set_dock_dodged(True, animate=True)
 
     def reposition(self):
         screen = QApplication.primaryScreen()
@@ -1233,9 +1658,9 @@ class FloatingDockWindow(QWidget):
         pct = max(50, min(100, int(self._settings.get("dock_width_percent", 100))))
         user_h = max(44, min(78, int(self._settings.get("dock_height_px", 52))))
         self._set_dock_border(highlighted=False)
+        full = screen.geometry()
 
         if overlay:
-            full = screen.geometry()
             dpr = screen.devicePixelRatio() or 1.0
             win_tb_h = int(round(get_windows_taskbar_height() / dpr))
             target_h = max(user_h, win_tb_h + 2) if pct >= 99 else user_h
@@ -1245,7 +1670,7 @@ class FloatingDockWindow(QWidget):
             target_w = full.width() if flush else max(560, min(full.width() - 8, int(full.width() * (pct / 100.0))))
             self.setFixedWidth(target_w)
             self.setFixedHeight(target_h)
-            self.move(full.x() + (full.width() - target_w) // 2, full.y() + full.height() - target_h)
+            self._shown_pos = QPoint(full.x() + (full.width() - target_w) // 2, full.y() + full.height() - target_h)
         else:
             avail = screen.availableGeometry()
             self._outer_layout.setContentsMargins(0, 3, 0, 3)
@@ -1253,7 +1678,11 @@ class FloatingDockWindow(QWidget):
             target_w = max(560, min(avail.width() - 24, int(avail.width() * (pct / 100.0))))
             self.setFixedWidth(target_w)
             self.setFixedHeight(user_h)
-            self.move(avail.x() + (avail.width() - target_w) // 2, max(avail.y(), avail.y() + avail.height() - user_h - 6))
+            self._shown_pos = QPoint(avail.x() + (avail.width() - target_w) // 2, max(avail.y(), avail.y() + avail.height() - user_h - 6))
+
+        self._hidden_pos = QPoint(self._shown_pos.x(), full.y() + full.height() + 8)
+        self._apply_responsive_layout(target_w)
+        self.move(self._hidden_pos if self._dodged else self._shown_pos)
 
     def _handle_toggle_widget_lock(self):
         if self._on_toggle_widget_lock:
@@ -1295,7 +1724,12 @@ class FloatingDockWindow(QWidget):
         act_island = menu.addAction("Tampilkan / Sembunyikan Dynamic Island")
         menu.addSeparator()
         act_quit = menu.addAction("Keluar Vesper")
-        chosen = menu.exec(event.globalPos())
+        self._menu_open = True
+        try:
+            chosen = menu.exec(event.globalPos())
+        finally:
+            self._menu_open = False
+            self._dodge_revealed_at = time.monotonic()
         if chosen == act_cfg:
             self._on_open_settings()
         elif chosen == act_add:
@@ -1315,15 +1749,18 @@ class FloatingDockWindow(QWidget):
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls() or event.mimeData().hasText():
+            self._drop_hover = True
             self._set_dock_border(highlighted=True)
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragLeaveEvent(self, event):
+        self._drop_hover = False
         self._set_dock_border(highlighted=False)
 
     def dropEvent(self, event):
+        self._drop_hover = False
         self._set_dock_border(highlighted=False)
         mime = event.mimeData()
         app_changed = False
@@ -1494,7 +1931,7 @@ class FloatingDockWindow(QWidget):
                 continue
             seen_hwnd.add(win["hwnd"])
             unpinned.append(win)
-            if len(unpinned) >= MAX_RUNNING_APPS_VISIBLE:
+            if len(unpinned) >= self._max_running_visible:
                 break
 
         collapsed = bool(self._settings.get("dock_running_collapsed", False))
@@ -1811,6 +2248,8 @@ class FloatingDockWindow(QWidget):
             )
         else:
             self._weather_pill.setText(" --°")
+        if hasattr(self, "_tools_popover"):
+            self._tools_popover.update_status(wsnap=wsnap)
 
     def update_snapshot(self, snap, active_media=None):
         self._cpu_pill.set_metric(snap.cpu_percent, f"CPU Usage: {snap.cpu_percent:.1f}% (klik: Task Manager)")
@@ -1826,6 +2265,8 @@ class FloatingDockWindow(QWidget):
             f"Baterai: {snap.battery_percent}% ({'Mengisi' if snap.is_charging else 'Baterai'})" if snap.has_battery else "Daya Listrik (AC)"
         )
         self._clock_pill.update()
+        if hasattr(self, "_tools_popover"):
+            self._tools_popover.update_status(snap=snap)
 
     def refresh_running_states(self):
         if self._widgets_tick is not None:

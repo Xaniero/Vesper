@@ -13,12 +13,22 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
-from audio_control import get_active_audio_app_name
+from audio_control import (
+    E_CAPTURE,
+    E_RENDER,
+    get_active_audio_app_name,
+    list_app_audio_sessions,
+    list_audio_devices,
+    set_app_session_mute,
+    set_app_session_volume,
+    set_default_audio_device,
+)
 from clipboard_store import IMAGE_EXTS
 from media_control import format_duration
 from settings_store import save_settings
@@ -32,6 +42,8 @@ EXPANDED_DUAL_W = 556
 EXPANDED_SINGLE_W = 404
 EXPANDED_MEDIA_H = 216
 EXPANDED_CLIP_H = 246
+EXPANDED_AUDIO_W = 468
+EXPANDED_AUDIO_H = 312
 EXPANDED_IDLE_H = 212
 AUDIO_PEAK_THRESHOLD = 0.003
 AUDIO_HOLD_SECONDS = 5.0
@@ -100,11 +112,14 @@ class IslandCapsuleFrame(QFrame):
         path.addRoundedRect(rect, rad, rad)
 
         bg = QLinearGradient(0, 0, 0, h)
+        base_a = 254
         if is_glass:
-            base_a = max(126, min(246, int(theme.t("glass_alpha")) + 4))
-            bg.setColorAt(0.0, QColor(min(255, r + 16), min(255, g + 18), min(255, b + 20), min(250, base_a + 12)))
+            base_a = max(0, min(246, int(theme.t("glass_alpha"))))
+            top_boost = min(12, base_a // 2)
+            bot_boost = min(16, base_a // 2)
+            bg.setColorAt(0.0, QColor(min(255, r + 16), min(255, g + 18), min(255, b + 20), min(250, base_a + top_boost)))
             bg.setColorAt(0.48, QColor(r, g, b, base_a))
-            bg.setColorAt(1.0, QColor(max(0, r - 6), max(0, g - 6), max(0, b - 6), min(252, base_a + 18)))
+            bg.setColorAt(1.0, QColor(max(0, r - 6), max(0, g - 6), max(0, b - 6), min(252, base_a + bot_boost)))
         else:
             bg.setColorAt(0.0, QColor(min(255, r + 8), min(255, g + 8), min(255, b + 8), 252))
             bg.setColorAt(0.55, QColor(r, g, b, 254))
@@ -115,16 +130,18 @@ class IslandCapsuleFrame(QFrame):
             p.save()
             p.setClipPath(path)
             if is_glass:
-                sheen = QLinearGradient(0, 0, 0, h * 0.48)
-                sheen.setColorAt(0.0, QColor(255, 255, 255, 48 if self._drop_glow else 38))
-                sheen.setColorAt(0.42, QColor(255, 255, 255, 10))
-                sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-                p.fillRect(QRectF(0, 0, w, h * 0.48), sheen)
+                if base_a > 0:
+                    sheen_scale = min(1.0, base_a / 110.0)
+                    sheen = QLinearGradient(0, 0, 0, h * 0.48)
+                    sheen.setColorAt(0.0, QColor(255, 255, 255, int(round((48 if self._drop_glow else 38) * sheen_scale))))
+                    sheen.setColorAt(0.42, QColor(255, 255, 255, int(round(10 * sheen_scale))))
+                    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+                    p.fillRect(QRectF(0, 0, w, h * 0.48), sheen)
 
-                glow = QRadialGradient(QPointF(w * 0.5, 0.0), max(w * 0.46, 72.0))
-                glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 46 if self._drop_glow else 24))
-                glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
-                p.fillRect(QRectF(0, 0, w, h), glow)
+                    glow = QRadialGradient(QPointF(w * 0.5, 0.0), max(w * 0.46, 72.0))
+                    glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), int(round((46 if self._drop_glow else 24) * sheen_scale))))
+                    glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+                    p.fillRect(QRectF(0, 0, w, h), glow)
             else:
                 sheen = QLinearGradient(0, 0, 0, h * 0.34)
                 sheen.setColorAt(0.0, QColor(255, 255, 255, 24))
@@ -332,6 +349,122 @@ class ClickableSeekSlider(QSlider):
             event.accept()
             return
         super().mousePressEvent(event)
+
+
+class MinimalVolumeBar(QWidget):
+    def __init__(self, on_change, on_drag_state=None):
+        super().__init__()
+        self._on_change = on_change
+        self._on_drag_state = on_drag_state
+        self._value = 100
+        self._muted = False
+        self._light_bg = False
+        self._hovered = False
+        self._dragging = False
+        self.setFixedSize(18, 66)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
+
+    def value(self) -> int:
+        return self._value
+
+    def setValue(self, val: int):
+        v = max(0, min(100, int(val)))
+        if v != self._value:
+            self._value = v
+            self.update()
+
+    def set_style_state(self, light_bg: bool, muted: bool):
+        self._light_bg = bool(light_bg)
+        self._muted = bool(muted)
+        self.update()
+
+    def _apply_y(self, y: float):
+        pad = 3.0
+        span = max(1.0, float(self.height()) - pad * 2.0)
+        ratio = max(0.0, min(1.0, 1.0 - (y - pad) / span))
+        val = int(round(ratio * 100.0))
+        if val != self._value:
+            self._value = val
+            self.update()
+            if self._on_change:
+                self._on_change(val)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            if self._on_drag_state:
+                self._on_drag_state(True)
+            self._apply_y(event.position().y())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._apply_y(event.position().y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._dragging:
+            self._dragging = False
+            if self._on_drag_state:
+                self._on_drag_state(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        dy = event.angleDelta().y()
+        if dy != 0:
+            step = 5 if dy > 0 else -5
+            val = max(0, min(100, self._value + step))
+            if val != self._value:
+                self._value = val
+                self.update()
+                if self._on_change:
+                    self._on_change(val)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        active = self._hovered or self._dragging
+        bar_w = 6.5 if active else 4.2
+        rad = bar_w / 2.0
+        pad = 3.0
+        track_h = max(8.0, h - pad * 2.0)
+        x = (w - bar_w) / 2.0
+
+        track_col = QColor(15, 23, 42, 38 if active else 26) if self._light_bg else QColor(255, 255, 255, 44 if active else 28)
+        p.setPen(Qt.NoPen)
+        p.setBrush(track_col)
+        p.drawRoundedRect(QRectF(x, pad, bar_w, track_h), rad, rad)
+
+        ratio = 0.0 if self._muted else (self._value / 100.0)
+        fill_h = track_h * ratio
+        if fill_h > 0.5:
+            fh = max(bar_w, fill_h)
+            fy = pad + track_h - fh
+            fill_col = QColor(16, 22, 30, 230 if active else 185) if self._light_bg else QColor(248, 250, 252, 240 if active else 190)
+            p.setBrush(fill_col)
+            p.drawRoundedRect(QRectF(x, fy, bar_w, fh), rad, rad)
+        p.end()
 
 
 class DraggableClipButton(QPushButton):
@@ -818,6 +951,13 @@ class DynamicIslandWindow(QWidget):
 
         self._state = "handle" if settings.get("island_hidden_handle", False) else "collapsed"
         self._tab = "media"
+        self._audio_subtab = "mixer"
+        self._updating_master_vol = False
+        self._media_audio_key = ""
+        self._media_audio_name = ""
+        self._media_audio_muted = False
+        self._updating_app_vol = False
+        self._app_vol_dragging = False
         self._media_visible = False
         self._is_playing = False
         self._last_audio_ts = 0.0
@@ -841,7 +981,7 @@ class DynamicIslandWindow(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
-        self.setFixedSize(EXPANDED_DUAL_W + 28, EXPANDED_CLIP_H + 18)
+        self.setFixedSize(EXPANDED_DUAL_W + 28, max(EXPANDED_CLIP_H, EXPANDED_AUDIO_H) + 18)
 
         self._pill = IslandCapsuleFrame(self)
         self._pill.setObjectName("islandPill")
@@ -854,6 +994,12 @@ class DynamicIslandWindow(QWidget):
         self._stack.addWidget(self._build_handle_bar())
         self._stack.addWidget(self._build_collapsed())
         self._stack.addWidget(self._build_expanded())
+
+        self._vol_flyout = self._build_vol_flyout()
+        self._vol_flyout.hide()
+        self._vol_flyout_timer = QTimer(self)
+        self._vol_flyout_timer.setSingleShot(True)
+        self._vol_flyout_timer.timeout.connect(self._on_vol_flyout_timeout)
 
         self._anim = QPropertyAnimation(self._pill, b"geometry", self)
         self._anim.setDuration(260)
@@ -885,8 +1031,10 @@ class DynamicIslandWindow(QWidget):
         w.setCursor(Qt.PointingHandCursor)
         w.setToolTip("Klik untuk buka Media, Lirik & Clipboard | Tarik ke atas untuk sembunyikan | Drop file ke sini")
         row = QHBoxLayout(w)
-        row.setContentsMargins(10, 4, 12, 4)
+        row.setContentsMargins(12, 4, 12, 4)
         row.setSpacing(8)
+        row.setAlignment(Qt.AlignCenter)
+        self._collapsed_row = row
 
         self._dot = QLabel()
         self._dot.setFixedSize(7, 7)
@@ -897,6 +1045,8 @@ class DynamicIslandWindow(QWidget):
         self._pomo_pill_lbl = QLabel("")
         self._pomo_pill_lbl.hide()
         self._clock_lbl = QLabel(datetime.now().strftime("%H:%M"))
+        self._clock_lbl.setAlignment(Qt.AlignCenter)
+        self._clock_lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
 
         row.addWidget(self._dot)
         row.addWidget(self._mini_disc)
@@ -949,8 +1099,8 @@ class DynamicIslandWindow(QWidget):
         self._audio_hub_btn = QPushButton()
         self._audio_hub_btn.setFixedSize(26, 26)
         self._audio_hub_btn.setCursor(Qt.PointingHandCursor)
-        self._audio_hub_btn.setToolTip("Audio Hub: Headset, Mic & Volume Mixer")
-        self._audio_hub_btn.clicked.connect(self._on_open_audio_hub)
+        self._audio_hub_btn.setToolTip("Sound Mixer, Output & Input Mic di dalam Island")
+        self._audio_hub_btn.clicked.connect(self._toggle_audio_mode)
 
         self._hide_btn = QPushButton()
         self._hide_btn.setFixedSize(26, 26)
@@ -980,6 +1130,7 @@ class DynamicIslandWindow(QWidget):
         self._body_stack.addWidget(self._build_dual_media_lyrics_view())
         self._body_stack.addWidget(self._build_clipboard_view())
         self._body_stack.addWidget(self._build_pomodoro_view())
+        self._body_stack.addWidget(self._build_audio_mixer_view())
         col.addWidget(self._body_stack, 1)
         return w
 
@@ -1038,7 +1189,10 @@ class DynamicIslandWindow(QWidget):
 
         ctrls = QHBoxLayout()
         ctrls.setSpacing(13)
-        self._mute_btn = self._transport_btn("volume", 14, self._toggle_mute, "Mute / Unmute Volume")
+        self._mute_btn = self._transport_btn("volume", 14, self._instant_mute_media_app, "Klik: Instant Mute | Hover / Gulir Roda Mouse: Atur Volume Musik")
+        self._mute_btn.wheelEvent = self._on_mute_btn_wheel
+        self._mute_btn.enterEvent = self._on_mute_btn_enter
+        self._mute_btn.leaveEvent = self._on_mute_btn_leave
         self._prev_btn = self._transport_btn("prev", 15, self._do_prev, "Sebelumnya")
         self._play_btn = self._transport_btn("play", 18, self._do_toggle_play, "Putar / Jeda", primary=True)
         self._next_btn = self._transport_btn("next", 15, self._do_next, "Berikutnya")
@@ -1158,6 +1312,271 @@ class DynamicIslandWindow(QWidget):
         act_row.addWidget(self._pomo_reset_btn)
         col.addLayout(act_row)
         return w
+
+    def _build_audio_mixer_view(self) -> QWidget:
+        w = QWidget()
+        col = QVBoxLayout(w)
+        col.setContentsMargins(0, 2, 0, 0)
+        col.setSpacing(7)
+
+        self._aud_master_card = QFrame()
+        self._aud_master_card.setObjectName("islandMasterCard")
+        m_row = QHBoxLayout(self._aud_master_card)
+        m_row.setContentsMargins(9, 6, 9, 6)
+        m_row.setSpacing(8)
+
+        self._aud_master_mute_btn = QPushButton()
+        self._aud_master_mute_btn.setFixedSize(26, 26)
+        self._aud_master_mute_btn.setCursor(Qt.PointingHandCursor)
+        self._aud_master_mute_btn.clicked.connect(self._toggle_aud_master_mute)
+
+        m_mid = QVBoxLayout()
+        m_mid.setSpacing(2)
+        m_top = QHBoxLayout()
+        self._aud_master_lbl = QLabel("Master Volume")
+        self._aud_master_pct = QLabel("50%")
+        m_top.addWidget(self._aud_master_lbl)
+        m_top.addStretch(1)
+        m_top.addWidget(self._aud_master_pct)
+
+        self._aud_master_slider = QSlider(Qt.Horizontal)
+        self._aud_master_slider.setRange(0, 100)
+        self._aud_master_slider.setCursor(Qt.PointingHandCursor)
+        self._aud_master_slider.valueChanged.connect(self._on_aud_master_slider)
+
+        m_mid.addLayout(m_top)
+        m_mid.addWidget(self._aud_master_slider)
+        m_row.addWidget(self._aud_master_mute_btn)
+        m_row.addLayout(m_mid, 1)
+        col.addWidget(self._aud_master_card)
+
+        tabs = QHBoxLayout()
+        tabs.setSpacing(6)
+        self._aud_tab_btns = {}
+        for key, label in (("mixer", "Sound Mixer"), ("output", "Output"), ("input", "Input Mic")):
+            btn = QPushButton(label)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, k=key: self._select_audio_subtab(k))
+            self._aud_tab_btns[key] = btn
+            tabs.addWidget(btn, 1)
+        col.addLayout(tabs)
+
+        self._aud_scroll = QScrollArea()
+        self._aud_scroll.setWidgetResizable(True)
+        self._aud_scroll.setFrameShape(QFrame.NoFrame)
+        self._aud_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._aud_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        self._aud_host = QWidget()
+        self._aud_host.setStyleSheet("background: transparent;")
+        self._aud_col = QVBoxLayout(self._aud_host)
+        self._aud_col.setContentsMargins(0, 1, 2, 1)
+        self._aud_col.setSpacing(5)
+        self._aud_scroll.setWidget(self._aud_host)
+        col.addWidget(self._aud_scroll, 1)
+        return w
+
+    def _aud_slider_css(self, accent_hex: str, light_bg: bool) -> str:
+        groove = "rgba(15,20,28,32)" if light_bg else "rgba(255,255,255,34)"
+        handle = "#0F172A" if light_bg else "#FFFFFF"
+        return (
+            f"QSlider::groove:horizontal {{ height: 4px; background: {groove}; border-radius: 2px; }} "
+            f"QSlider::sub-page:horizontal {{ background: {accent_hex}; border-radius: 2px; }} "
+            f"QSlider::handle:horizontal {{ width: 11px; height: 11px; margin: -3.5px 0; border-radius: 5.5px; background: {handle}; }}"
+        )
+
+    def _apply_audio_view_theme(self, light_bg: bool):
+        acc = theme.t("accent")
+        acc_on = theme.t("accent_on")
+        tp = "#101418" if light_bg else theme.t("text_primary")
+        ts = "#424D59" if light_bg else theme.t("text_secondary")
+        card_bg = "rgba(15,23,42,12)" if light_bg else "rgba(255,255,255,10)"
+        card_bd = "rgba(15,23,42,26)" if light_bg else "rgba(255,255,255,22)"
+        btn_bg = "rgba(15,23,42,16)" if light_bg else "rgba(255,255,255,14)"
+        btn_hov = "rgba(15,23,42,28)" if light_bg else "rgba(255,255,255,28)"
+
+        self._aud_master_card.setStyleSheet(
+            f"QFrame#islandMasterCard {{ background: {card_bg}; border: 1px solid {card_bd}; border-radius: 10px; }}"
+        )
+        self._aud_master_lbl.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 600;")
+        self._aud_master_pct.setStyleSheet(f"border: none; background: transparent; color: {acc if not light_bg else tp}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;")
+        self._aud_master_slider.setStyleSheet(self._aud_slider_css(acc, light_bg))
+        self._aud_master_mute_btn.setStyleSheet(
+            f"QPushButton {{ background: {btn_bg}; border: none; border-radius: 7px; }} "
+            f"QPushButton:hover {{ background: {btn_hov}; }}"
+        )
+        for key, btn in self._aud_tab_btns.items():
+            active = (key == self._audio_subtab)
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {acc if active else btn_bg}; color: {acc_on if active else ts}; "
+                f"border: 1px solid {acc if active else card_bd}; border-radius: 8px; padding: 4px 8px; "
+                f"font-family: '{theme.FONT_UI}'; font-size: 10.5px; font-weight: 700; }} "
+                f"QPushButton:hover {{ background: {acc if active else btn_hov}; }}"
+            )
+        if self._tab == "audio":
+            self._refresh_audio_master()
+            self._rebuild_audio_content()
+
+    def _select_audio_subtab(self, key: str):
+        self._audio_subtab = key
+        self._apply_audio_view_theme(self._pill.is_light_surface())
+
+    def _refresh_audio_master(self):
+        self._updating_master_vol = True
+        try:
+            pct = int(round(self._volume.get_volume() * 100.0))
+            muted = self._volume.get_mute()
+            light_bg = self._pill.is_light_surface()
+            tp = "#101418" if light_bg else theme.t("text_primary")
+            self._aud_master_slider.setValue(pct)
+            self._aud_master_pct.setText("Mute" if muted else f"{pct}%")
+            self._aud_master_mute_btn.setIcon(
+                QIcon(theme.draw_vector_icon("mute" if muted else "volume", 14, theme.t("danger") if muted else tp))
+            )
+        finally:
+            self._updating_master_vol = False
+
+    def _toggle_aud_master_mute(self):
+        self._volume.set_mute(not self._volume.get_mute())
+        self._refresh_audio_master()
+        self._refresh_transport_icons()
+
+    def _on_aud_master_slider(self, val: int):
+        if self._updating_master_vol:
+            return
+        self._volume.set_volume(val / 100.0)
+        if val > 1 and self._volume.get_mute():
+            self._volume.set_mute(False)
+        self._aud_master_pct.setText(f"{val}%")
+        self._refresh_transport_icons()
+
+    def _refresh_audio_view(self):
+        self._apply_audio_view_theme(self._pill.is_light_surface())
+
+    def _rebuild_audio_content(self):
+        while self._aud_col.count():
+            item = self._aud_col.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        light_bg = self._pill.is_light_surface()
+        tm = "#5C6875" if light_bg else theme.t("text_muted")
+        if self._audio_subtab == "mixer":
+            sessions = list_app_audio_sessions()
+            if not sessions:
+                empty = QLabel("Belum ada aplikasi yang memutar suara.")
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setStyleSheet(f"color: {tm}; font-family: '{theme.FONT_UI}'; font-size: 11px; padding: 20px 8px;")
+                self._aud_col.addWidget(empty)
+            else:
+                for sess in sessions:
+                    self._aud_col.addWidget(self._make_audio_mixer_row(sess, light_bg))
+        elif self._audio_subtab == "output":
+            self._populate_audio_devices(E_RENDER, "headset", light_bg)
+        else:
+            self._populate_audio_devices(E_CAPTURE, "mic", light_bg)
+        self._aud_col.addStretch(1)
+
+    def _populate_audio_devices(self, flow: int, icon_kind: str, light_bg: bool):
+        devices = list_audio_devices(flow)
+        tp = "#101418" if light_bg else theme.t("text_primary")
+        ts = "#424D59" if light_bg else theme.t("text_secondary")
+        tm = "#5C6875" if light_bg else theme.t("text_muted")
+        card_bg = "rgba(15,23,42,10)" if light_bg else "rgba(255,255,255,10)"
+        card_bd = "rgba(15,23,42,24)" if light_bg else "rgba(255,255,255,22)"
+        if not devices:
+            lbl = QLabel("Tidak ada perangkat audio aktif.")
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setStyleSheet(f"color: {tm}; font-family: '{theme.FONT_UI}'; font-size: 11px; padding: 20px 8px;")
+            self._aud_col.addWidget(lbl)
+            return
+
+        acc = theme.t("accent")
+        for dev in devices:
+            is_def = dev["is_default"]
+            btn = QPushButton()
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(34)
+            btn.setIcon(QIcon(theme.draw_vector_icon(icon_kind, 14, acc if is_def else ts)))
+            btn.setIconSize(QSize(14, 14))
+            btn.setText(("  [Aktif] " if is_def else "  ") + dev["name"])
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; padding: 6px 10px; "
+                f"background: {theme.accent_rgba(34) if is_def else card_bg}; "
+                f"border: 1px solid {theme.accent_rgba(160) if is_def else card_bd}; "
+                f"border-radius: 9px; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: {'700' if is_def else '500'}; }} "
+                f"QPushButton:hover {{ background: {theme.accent_rgba(52)}; border-color: {acc}; }}"
+            )
+            btn.clicked.connect(lambda checked=False, did=dev["id"], fl=flow: self._switch_audio_device(did, fl))
+            self._aud_col.addWidget(btn)
+
+    def _switch_audio_device(self, device_id: str, flow: int):
+        set_default_audio_device(device_id)
+        if flow == E_RENDER:
+            self._volume.rebind()
+            self._refresh_audio_master()
+        self._rebuild_audio_content()
+
+    def _make_audio_mixer_row(self, sess: dict, light_bg: bool) -> QFrame:
+        acc = theme.t("accent")
+        tp = "#101418" if light_bg else theme.t("text_primary")
+        ts = "#424D59" if light_bg else theme.t("text_secondary")
+        card_bg = "rgba(15,23,42,10)" if light_bg else "rgba(255,255,255,10)"
+        card_bd = "rgba(15,23,42,24)" if light_bg else "rgba(255,255,255,20)"
+        hov_bg = "rgba(15,23,42,22)" if light_bg else "rgba(255,255,255,24)"
+
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background: {card_bg}; border: 1px solid {theme.accent_rgba(95) if sess['active'] else card_bd}; border-radius: 9px; }}"
+        )
+        row = QHBoxLayout(card)
+        row.setContentsMargins(8, 5, 8, 5)
+        row.setSpacing(8)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(20, 20)
+        icon_lbl.setStyleSheet("border: none; background: transparent;")
+        exe = sess.get("exe_path", "")
+        if exe and os.path.isfile(exe):
+            icon_lbl.setPixmap(self._icon_provider.icon(QFileInfo(exe)).pixmap(18, 18))
+        else:
+            icon_lbl.setPixmap(theme.draw_vector_icon("volume", 14, ts))
+
+        mid = QVBoxLayout()
+        mid.setSpacing(2)
+        top = QHBoxLayout()
+        name_lbl = QLabel(sess["name"][:24])
+        name_lbl.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 10.5px; font-weight: 600;")
+        pct_lbl = QLabel("Mute" if sess["muted"] else f"{sess['volume']}%")
+        pct_lbl.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 10px;")
+        top.addWidget(name_lbl)
+        top.addStretch(1)
+        top.addWidget(pct_lbl)
+
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(0, 100)
+        slider.setValue(sess["volume"])
+        slider.setCursor(Qt.PointingHandCursor)
+        slider.setStyleSheet(self._aud_slider_css(acc if sess["active"] else theme.t("accent_soft"), light_bg))
+        slider.valueChanged.connect(lambda v, k=sess["key"], pl=pct_lbl: (set_app_session_volume(k, v), pl.setText(f"{v}%")))
+
+        mid.addLayout(top)
+        mid.addWidget(slider)
+
+        mute_btn = QPushButton()
+        mute_btn.setFixedSize(24, 24)
+        mute_btn.setCursor(Qt.PointingHandCursor)
+        mute_btn.setIcon(QIcon(theme.draw_vector_icon("mute" if sess["muted"] else "volume", 13, theme.t("danger") if sess["muted"] else ts)))
+        mute_btn.setStyleSheet(f"QPushButton {{ background: transparent; border: none; border-radius: 6px; }} QPushButton:hover {{ background: {hov_bg}; }}")
+        mute_btn.clicked.connect(lambda checked=False, k=sess["key"], m=sess["muted"]: (set_app_session_mute(k, not m), self._rebuild_audio_content()))
+
+        row.addWidget(icon_lbl)
+        row.addLayout(mid, 1)
+        row.addWidget(mute_btn)
+        return card
 
     def _format_pomo(self) -> str:
         m = self._pomo_remaining_sec // 60
@@ -1341,6 +1760,8 @@ class DynamicIslandWindow(QWidget):
         )
 
         self._refresh_transport_icons()
+        self._apply_media_app_vol_theme(light_bg)
+        self._apply_audio_view_theme(light_bg)
         self._apply_pill_style(self._state, self._media_visible)
         self._rebuild_clipboard_view()
         self._mini_disc.update()
@@ -1368,10 +1789,11 @@ class DynamicIslandWindow(QWidget):
             f"QPushButton {{ background: {acc if clip_active else btn_bg}; border: none; border-radius: 13px; }} "
             f"QPushButton:hover {{ background: {acc if clip_active else btn_hov}; }}"
         )
-        self._audio_hub_btn.setIcon(QIcon(theme.draw_vector_icon("headset", 13, tp)))
+        aud_active = (self._tab == "audio")
+        self._audio_hub_btn.setIcon(QIcon(theme.draw_vector_icon("headset", 13, acc_on if aud_active else tp)))
         self._audio_hub_btn.setStyleSheet(
-            f"QPushButton {{ background: {btn_bg}; border: none; border-radius: 13px; }} "
-            f"QPushButton:hover {{ background: {btn_hov}; }}"
+            f"QPushButton {{ background: {acc if aud_active else btn_bg}; border: none; border-radius: 13px; }} "
+            f"QPushButton:hover {{ background: {acc if aud_active else btn_hov}; }}"
         )
         self._hide_btn.setIcon(QIcon(theme.draw_vector_icon("close", 11, ts)))
         self._hide_btn.setStyleSheet(
@@ -1386,9 +1808,10 @@ class DynamicIslandWindow(QWidget):
         ts = "#424D59" if light_bg else theme.t("text_secondary")
         play_col = "#0B0E12" if light_bg else "#FFFFFF"
         hov_bg = "rgba(0,0,0,20)" if light_bg else "rgba(255,255,255,22)"
-        muted = self._volume.get_mute()
+        muted = self._media_audio_muted or self._volume.get_mute()
+        flyout_open = hasattr(self, "_vol_flyout") and self._vol_flyout.isVisible()
         lyrics_on = bool(self._settings.get("island_show_lyrics", True))
-        self._mute_btn.setIcon(QIcon(theme.draw_vector_icon("mute" if muted else "volume", 14, theme.t("danger") if muted else ts)))
+        self._mute_btn.setIcon(QIcon(theme.draw_vector_icon("mute" if muted else "volume", 14, theme.t("danger") if muted else (acc if flyout_open else ts))))
         self._prev_btn.setIcon(QIcon(theme.draw_vector_icon("prev", 16, tp)))
         self._play_btn.setIcon(QIcon(theme.draw_vector_icon("pause" if self._is_playing else "play", 20, play_col)))
         self._next_btn.setIcon(QIcon(theme.draw_vector_icon("next", 16, tp)))
@@ -1407,6 +1830,30 @@ class DynamicIslandWindow(QWidget):
             f"QPushButton:hover {{ background: {theme.accent_rgba(46) if lyrics_on else hov_bg}; }}"
         )
 
+    def _build_vol_flyout(self) -> QFrame:
+        box = QFrame(self)
+        box.setObjectName("islandVolFlyout")
+        box.setFixedSize(34, 94)
+        col = QVBoxLayout(box)
+        col.setContentsMargins(4, 6, 4, 6)
+        col.setSpacing(4)
+        col.setAlignment(Qt.AlignHCenter)
+
+        self._app_vol_pct = QLabel("100%")
+        self._app_vol_pct.setAlignment(Qt.AlignCenter)
+
+        self._app_vol_slider = MinimalVolumeBar(
+            self._on_media_app_vol_changed,
+            on_drag_state=self._on_app_vol_drag_state,
+        )
+        self._app_vol_slider.setToolTip("Geser atau gulir roda mouse untuk volume aplikasi musik")
+
+        col.addWidget(self._app_vol_pct)
+        col.addWidget(self._app_vol_slider, 0, Qt.AlignHCenter)
+        box.enterEvent = self._on_vol_flyout_enter
+        box.leaveEvent = self._on_vol_flyout_leave
+        return box
+
     def _toggle_lyrics_panel(self):
         self._settings["island_show_lyrics"] = not bool(self._settings.get("island_show_lyrics", True))
         save_settings(self._settings)
@@ -1415,11 +1862,16 @@ class DynamicIslandWindow(QWidget):
 
     def _set_tab(self, tab_key: str):
         self._tab = tab_key
-        idx = 1 if tab_key == "clipboard" else (2 if tab_key == "pomodoro" else 0)
+        if hasattr(self, "_vol_flyout") and self._vol_flyout.isVisible():
+            self._vol_flyout.hide()
+            self._sync_window_mask()
+        idx = 1 if tab_key == "clipboard" else (2 if tab_key == "pomodoro" else (3 if tab_key == "audio" else 0))
         self._body_stack.setCurrentIndex(idx)
         self._refresh_top_action_icons()
         if tab_key == "clipboard":
             self._rebuild_clipboard_view()
+        elif tab_key == "audio":
+            self._refresh_audio_view()
         if self._state == "expanded":
             self._animate_to_current()
 
@@ -1428,6 +1880,9 @@ class DynamicIslandWindow(QWidget):
 
     def _toggle_pomo_mode(self):
         self._set_tab("media" if self._tab == "pomodoro" else "pomodoro")
+
+    def _toggle_audio_mode(self):
+        self._set_tab("media" if self._tab == "audio" else "audio")
 
     def show_toast(self, message: str):
         if not message:
@@ -1560,7 +2015,12 @@ class DynamicIslandWindow(QWidget):
         pad = 6 if self._state == "handle" else 4
         masked = r.adjusted(-pad, -pad, pad, pad).intersected(self.rect())
         if not masked.isEmpty():
-            self.setMask(QRegion(masked))
+            region = QRegion(masked)
+            if hasattr(self, "_vol_flyout") and self._vol_flyout.isVisible():
+                vf = self._vol_flyout.geometry().adjusted(-2, -8, 2, 2).intersected(self.rect())
+                if not vf.isEmpty():
+                    region = region.united(QRegion(vf))
+            self.setMask(region)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1569,6 +2029,8 @@ class DynamicIslandWindow(QWidget):
                 return
             local_cursor = self.mapFromGlobal(QCursor.pos())
             if self._pill.geometry().adjusted(-8, -8, 8, 8).contains(local_cursor):
+                return
+            if hasattr(self, "_vol_flyout") and self._vol_flyout.isVisible() and self._vol_flyout.geometry().adjusted(-8, -10, 8, 8).contains(local_cursor):
                 return
             self._apply_state("collapsed", animate=True, persist=False)
 
@@ -1616,6 +2078,10 @@ class DynamicIslandWindow(QWidget):
                 self._animate_to_current()
 
     def mousePressEvent(self, event):
+        if hasattr(self, "_vol_flyout") and self._vol_flyout.isVisible():
+            if not self._vol_flyout.geometry().contains(event.position().toPoint()):
+                self._vol_flyout.hide()
+                self._sync_window_mask()
         if event.button() == Qt.LeftButton and self._pill.geometry().contains(event.position().toPoint()):
             self._press_y = event.globalPosition().y()
             self._drag_triggered = False
@@ -1665,7 +2131,8 @@ class DynamicIslandWindow(QWidget):
         elif chosen == act_music:
             self._on_jump_music()
         elif chosen == act_audio:
-            self._on_open_audio_hub()
+            self._set_tab("audio")
+            self._apply_state("expanded", animate=True, persist=False)
         elif chosen == act_cfg:
             self._on_open_settings()
         elif chosen == act_quit:
@@ -1676,7 +2143,9 @@ class DynamicIslandWindow(QWidget):
         if not screen:
             return
         avail = screen.availableGeometry()
-        self.move(avail.x() + (avail.width() - self.width()) // 2, avail.y())
+        x = avail.x() + (avail.width() - self.width()) // 2
+        self.move(x, avail.y())
+        self._sync_window_mask()
 
     def _pill_rect(self, state: str, media_active: bool) -> QRect:
         if state == "handle":
@@ -1687,6 +2156,8 @@ class DynamicIslandWindow(QWidget):
                 w, h = 440, EXPANDED_CLIP_H
             elif self._tab == "pomodoro":
                 w, h = 396, 196
+            elif self._tab == "audio":
+                w, h = EXPANDED_AUDIO_W, EXPANDED_AUDIO_H
             elif media_active:
                 w = EXPANDED_DUAL_W if show_lyrics else EXPANDED_SINGLE_W
                 h = EXPANDED_MEDIA_H
@@ -1723,6 +2194,8 @@ class DynamicIslandWindow(QWidget):
 
     def _apply_state(self, new_state: str, animate: bool = True, persist: bool = False):
         self._state = new_state
+        if new_state != "expanded" and hasattr(self, "_vol_flyout"):
+            self._vol_flyout.hide()
         if new_state == "expanded":
             self._expanded_at = time.monotonic()
         if persist:
@@ -1755,6 +2228,12 @@ class DynamicIslandWindow(QWidget):
         self._track_lbl.setVisible(visible)
         self._spectrum.setVisible(visible)
         self._dot.setVisible(not visible)
+        if visible:
+            self._collapsed_row.setContentsMargins(10, 4, 12, 4)
+            self._collapsed_row.setAlignment(Qt.AlignVCenter)
+        else:
+            self._collapsed_row.setContentsMargins(12, 4, 12, 4)
+            self._collapsed_row.setAlignment(Qt.AlignCenter)
         if self._state != "handle":
             self._apply_pill_style(self._state, visible)
             if animate:
@@ -1855,6 +2334,180 @@ class DynamicIslandWindow(QWidget):
         sessions, current = self._smtc.refresh(peak)
         self._apply_media_info(sessions, current, peak)
 
+    def _find_media_audio_session(self, current):
+        if current is None:
+            return None
+        sessions = list_app_audio_sessions()
+        if not sessions:
+            return None
+        raw_id = (current.app_id or "").lower().strip()
+        for pref in ("web:", "win32:"):
+            if raw_id.startswith(pref):
+                raw_id = raw_id[len(pref):]
+        id_base = raw_id.split("!", 1)[0].split("_", 1)[0]
+        if id_base.endswith(".exe"):
+            id_base = id_base[:-4]
+        name_low = (current.app_name or "").lower().strip()
+        aliases = {
+            "edge": "msedge",
+            "microsoft edge": "msedge",
+            "google chrome": "chrome",
+            "brave browser": "brave",
+            "mozilla firefox": "firefox",
+        }
+        alias_key = aliases.get(name_low, "")
+
+        for s in sessions:
+            sk = (s.get("key") or "").lower()
+            sn = (s.get("name") or "").lower()
+            if sk and (sk == id_base or sk == name_low or (alias_key and sk == alias_key) or sn == name_low):
+                return s
+        for s in sessions:
+            sk = (s.get("key") or "").lower()
+            if len(sk) >= 3 and (sk in raw_id or sk in name_low or (id_base and id_base in sk)):
+                return s
+        return None
+
+    def _apply_media_app_vol_theme(self, light_bg: bool):
+        tp = "#101418" if light_bg else theme.t("text_primary")
+        r, g, b = self._pill.resolved_base_rgb()
+        is_glass = (self._pill._surface_style == "glass")
+        raw_a = max(0, min(255, int(theme.t("glass_alpha"))))
+        alpha = max(24, min(244, raw_a + min(12, raw_a // 2))) if is_glass else 244
+        bg = f"rgba({r}, {g}, {b}, {alpha})"
+        bd = "rgba(15, 23, 42, 34)" if light_bg else "rgba(255, 255, 255, 36)"
+        self._vol_flyout.setStyleSheet(
+            f"QFrame#islandVolFlyout {{ background: {bg}; border: 1px solid {bd}; border-radius: 14px; }}"
+        )
+        self._app_vol_slider.set_style_state(light_bg, self._media_audio_muted)
+        self._app_vol_pct.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 8.5px; font-weight: 700;")
+
+    def _position_vol_flyout(self):
+        pt = self._mute_btn.mapTo(self, QPoint(self._mute_btn.width() // 2, self._mute_btn.height()))
+        pill_bot = self._pill.geometry().bottom()
+        x = max(8, min(self.width() - self._vol_flyout.width() - 8, pt.x() - self._vol_flyout.width() // 2))
+        y = min(self.height() - self._vol_flyout.height() - 4, pill_bot + 4)
+        self._vol_flyout.move(x, y)
+        self._vol_flyout.raise_()
+
+    def _show_vol_flyout(self):
+        self._vol_flyout_timer.stop()
+        self._sync_media_app_volume(self._current_media, force=True)
+        self._position_vol_flyout()
+        if not self._vol_flyout.isVisible():
+            self._vol_flyout.show()
+            self._vol_flyout.raise_()
+            self._sync_window_mask()
+            self._refresh_transport_icons()
+
+    def _on_vol_flyout_timeout(self):
+        if self._app_vol_dragging:
+            return
+        local_win = self.mapFromGlobal(QCursor.pos())
+        mute_rect = QRect(self._mute_btn.mapTo(self, QPoint(0, 0)), self._mute_btn.size()).adjusted(-6, -4, 6, 16)
+        if self._vol_flyout.geometry().adjusted(-6, -14, 6, 6).contains(local_win) or mute_rect.contains(local_win):
+            return
+        self._vol_flyout.hide()
+        self._sync_window_mask()
+        self._refresh_transport_icons()
+
+    def _on_mute_btn_enter(self, event):
+        if self._state == "expanded" and self._tab == "media":
+            self._show_vol_flyout()
+        QPushButton.enterEvent(self._mute_btn, event)
+
+    def _on_mute_btn_leave(self, event):
+        self._vol_flyout_timer.start(240)
+        QPushButton.leaveEvent(self._mute_btn, event)
+
+    def _on_vol_flyout_enter(self, event):
+        self._vol_flyout_timer.stop()
+        QFrame.enterEvent(self._vol_flyout, event)
+
+    def _on_vol_flyout_leave(self, event):
+        if not self._app_vol_dragging:
+            self._vol_flyout_timer.start(220)
+        QFrame.leaveEvent(self._vol_flyout, event)
+
+    def _on_app_vol_drag_state(self, dragging: bool):
+        self._app_vol_dragging = bool(dragging)
+        if not dragging:
+            self._vol_flyout_timer.start(260)
+
+    def _instant_mute_media_app(self):
+        self._sync_media_app_volume(self._current_media, force=True)
+        self._toggle_media_app_mute()
+
+    def _on_mute_btn_wheel(self, event):
+        dy = event.angleDelta().y()
+        if dy == 0:
+            return
+        self._show_vol_flyout()
+        step = 5 if dy > 0 else -5
+        new_val = max(0, min(100, self._app_vol_slider.value() + step))
+        self._app_vol_slider.setValue(new_val)
+        self._on_media_app_vol_changed(new_val)
+        self._vol_flyout_timer.start(1400)
+        event.accept()
+
+    def _sync_media_app_volume(self, current, force: bool = False):
+        if not force and (self._state != "expanded" or self._tab != "media" or not self._vol_flyout.isVisible()):
+            return
+        if self._app_vol_dragging:
+            return
+        sess = self._find_media_audio_session(current)
+        self._updating_app_vol = True
+        try:
+            if sess:
+                self._media_audio_key = sess["key"]
+                self._media_audio_name = sess["name"]
+                self._media_audio_muted = bool(sess["muted"])
+                vol = max(0, min(100, int(sess["volume"])))
+                tip = f"Volume khusus {self._media_audio_name}"
+            else:
+                self._media_audio_key = ""
+                self._media_audio_name = "Master"
+                self._media_audio_muted = bool(self._volume.get_mute())
+                vol = int(round(self._volume.get_volume() * 100.0))
+                tip = "Master Volume"
+            self._app_vol_slider.setValue(vol)
+            self._app_vol_pct.setText("Mute" if self._media_audio_muted else f"{vol}%")
+            self._app_vol_slider.setToolTip(tip)
+            self._apply_media_app_vol_theme(self._pill.is_light_surface())
+        finally:
+            self._updating_app_vol = False
+
+    def _on_media_app_vol_changed(self, val: int):
+        if self._updating_app_vol:
+            return
+        if self._media_audio_key:
+            set_app_session_volume(self._media_audio_key, val)
+            if val > 0 and self._media_audio_muted:
+                set_app_session_mute(self._media_audio_key, False)
+                self._media_audio_muted = False
+                self._apply_media_app_vol_theme(self._pill.is_light_surface())
+        else:
+            self._volume.set_volume(val / 100.0)
+            if val > 0 and self._volume.get_mute():
+                self._volume.set_mute(False)
+                self._media_audio_muted = False
+                self._apply_media_app_vol_theme(self._pill.is_light_surface())
+        self._app_vol_pct.setText(f"{val}%")
+        self._refresh_transport_icons()
+
+    def _toggle_media_app_mute(self):
+        if self._media_audio_key:
+            new_mute = not self._media_audio_muted
+            set_app_session_mute(self._media_audio_key, new_mute)
+            self._media_audio_muted = new_mute
+        else:
+            new_mute = not self._volume.get_mute()
+            self._volume.set_mute(new_mute)
+            self._media_audio_muted = new_mute
+        self._app_vol_pct.setText("Mute" if new_mute else f"{self._app_vol_slider.value()}%")
+        self._apply_media_app_vol_theme(self._pill.is_light_surface())
+        self._refresh_transport_icons()
+
     def _toggle_mute(self):
         self._volume.set_mute(not self._volume.get_mute())
         self._refresh_transport_icons()
@@ -1950,6 +2603,7 @@ class DynamicIslandWindow(QWidget):
             self._big_disc.set_cover_bytes(b"", "")
 
         self._refresh_transport_icons()
+        self._sync_media_app_volume(current if show_media else None)
         self._last_peak = peak
         if show_media != self._media_visible:
             self._apply_media_visibility(show_media, animate=True)

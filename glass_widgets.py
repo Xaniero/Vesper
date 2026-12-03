@@ -4,7 +4,7 @@ import math
 import os
 import subprocess
 import uuid
-from PySide6.QtCore import QFileInfo, QPoint, QPointF, QRectF, QSize, Qt, QUrl
+from PySide6.QtCore import QEvent, QFileInfo, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -195,6 +195,19 @@ class FloatingWidgetTile(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         hide_from_alt_tab(int(self.winId()))
+
+    def _restore_from_show_desktop(self):
+        if self._mgr.isVisible() and self._mgr._is_tile_enabled(self.widget_key):
+            if self.windowState() & Qt.WindowMinimized:
+                self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+            if not self.isVisible():
+                self.show()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and (self.windowState() & Qt.WindowMinimized):
+            if self._mgr.isVisible() and self._mgr._is_tile_enabled(self.widget_key):
+                QTimer.singleShot(80, self._restore_from_show_desktop)
 
     def _can_edit(self) -> bool:
         mode = self._mgr._settings.get("widget_layout_mode", "snap")
@@ -980,32 +993,114 @@ class GlassWidgetsWindow:
         b.clicked.connect(cb)
         return b
 
-    def _default_positions(self):
-        screen = QApplication.primaryScreen()
-        avail = screen.availableGeometry() if screen else None
-        col_w = 316
-        right_x = (avail.right() - col_w - 16) if avail else 1170
-        top_y = (avail.y() + 16) if avail else 24
-        center_x = (avail.x() + (avail.width() - 368) // 2) if avail else 500
-        return {
-            "clock": (right_x, top_y, col_w, 102),
-            "weather": (right_x, top_y + 110, col_w, 86),
-            "system": (right_x, top_y + 204, col_w, 134),
-            "media": (right_x, top_y + 346, 212, 114),
-            "battery": (right_x + 220, top_y + 346, 96, 114),
-            "calendar": (right_x, top_y + 468, col_w, 456),
-            "favorites": (right_x - 212, top_y, 204, 198),
-            "searchbar": (center_x, top_y + 58, 368, 92),
-        }
+    def _safe_screen_bounds(self, avail_override: QRect = None):
+        if avail_override is not None:
+            avail = avail_override
+        else:
+            screen = QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 720)
+        dock_h = int(self._settings.get("dock_height_px", 52)) if self._settings.get("show_dock", True) else 0
+        dock_reserve = (dock_h + 14) if dock_h > 0 else 12
+        safe_left = avail.x() + 10
+        safe_top = avail.y() + 14
+        safe_right = avail.x() + avail.width() - 10
+        safe_bottom = max(safe_top + 320, avail.y() + avail.height() - dock_reserve)
+        return avail, safe_left, safe_top, safe_right, safe_bottom
+
+    def _clamp_tile_rect(self, key: str, x: int, y: int, w: int, h: int, bounds):
+        _avail, safe_left, safe_top, safe_right, safe_bottom = bounds
+        tile = self._tiles.get(key)
+        min_w, min_h = tile._min_size if tile else (80, 64)
+        max_w, max_h = tile._max_size if tile else (600, 680)
+        avail_w = max(min_w, safe_right - safe_left)
+        avail_h = max(min_h, safe_bottom - safe_top)
+        w = max(min_w, min(max_w, min(w, avail_w)))
+        h = max(min_h, min(max_h, min(h, avail_h)))
+        x = max(safe_left, min(safe_right - w, x))
+        y = max(safe_top, min(safe_bottom - h, y))
+        return x, y, w, h
+
+    def _default_positions(self, avail_override: QRect = None):
+        bounds = self._safe_screen_bounds(avail_override)
+        avail, safe_left, safe_top, safe_right, safe_bottom = bounds
+        usable_w = safe_right - safe_left
+        usable_h = safe_bottom - safe_top
+        gap = 8
+
+        if usable_h >= 880 and usable_w >= 1100:
+            col_w = 316
+            rx = safe_right - col_w - 6
+            top_y = safe_top + 2
+            cal_h = min(456, max(300, safe_bottom - (top_y + 468)))
+            fav_x = max(safe_left, rx - 204 - gap)
+            sb_w = 368
+            sb_x = avail.x() + (avail.width() - sb_w) // 2
+            if sb_x + sb_w > fav_x - gap:
+                sb_x = max(safe_left, fav_x - sb_w - gap)
+            raw = {
+                "clock": (rx, top_y, col_w, 102),
+                "weather": (rx, top_y + 110, col_w, 86),
+                "system": (rx, top_y + 204, col_w, 134),
+                "media": (rx, top_y + 346, 212, 114),
+                "battery": (rx + 220, top_y + 346, 96, 114),
+                "calendar": (rx, top_y + 468, col_w, cal_h),
+                "favorites": (fav_x, top_y, 204, 198),
+                "searchbar": (sb_x, top_y + 56, sb_w, 92),
+            }
+        else:
+            col_w = 286 if usable_w >= 1180 else max(248, min(276, int(usable_w * 0.28)))
+            rx = safe_right - col_w - 4
+            top_y = safe_top + 2
+            h_clock, h_weather, h_sys, h_mb = 90, 76, 122, 104
+            batt_w = 88
+            media_w = max(168, col_w - batt_w - gap)
+            y_weather = top_y + h_clock + gap
+            y_sys = y_weather + h_weather + gap
+            y_mb = y_sys + h_sys + gap
+            col1_h = (y_mb + h_mb) - top_y
+
+            c2_w = max(276, col_w)
+            c2_x = max(safe_left, rx - c2_w - gap)
+            cal_h = max(300, min(max(col1_h, 420), usable_h - 6))
+
+            left_space = (c2_x - gap) - safe_left
+            sb_y = top_y + 42
+            if left_space >= 240:
+                sb_w = min(336, left_space)
+                sb_x = safe_left + max(0, (left_space - sb_w) // 2)
+                fav_w = min(204, left_space)
+                fav_h = max(144, min(192, safe_bottom - (sb_y + 84 + gap)))
+                fav_x = sb_x
+                fav_y = sb_y + 84 + gap
+            else:
+                sb_w = min(300, max(240, usable_w - col_w - 24))
+                sb_x = safe_left
+                fav_w = min(204, col_w)
+                fav_h = max(144, min(184, safe_bottom - (y_mb + h_mb + gap)))
+                fav_x = rx
+                fav_y = y_mb + h_mb + gap
+
+            raw = {
+                "clock": (rx, top_y, col_w, h_clock),
+                "weather": (rx, y_weather, col_w, h_weather),
+                "system": (rx, y_sys, col_w, h_sys),
+                "media": (rx, y_mb, media_w, h_mb),
+                "battery": (rx + media_w + gap, y_mb, batt_w, h_mb),
+                "calendar": (c2_x, top_y, c2_w, cal_h),
+                "favorites": (fav_x, fav_y, fav_w, fav_h),
+                "searchbar": (sb_x, sb_y, sb_w, 84),
+            }
+
+        return {k: self._clamp_tile_rect(k, *vals, bounds) for k, vals in raw.items()}
 
     def _restore_all_layouts(self):
         if self._settings.get("widget_layout_mode", "snap") == "locked":
             self._apply_locked_stack()
             return
+        bounds = self._safe_screen_bounds()
+        avail, _safe_left, _safe_top, _safe_right, _safe_bottom = bounds
         defaults = self._default_positions()
         saved = self._settings.get("widget_layouts", {})
-        screen = QApplication.primaryScreen()
-        avail = screen.availableGeometry() if screen else None
 
         for key, tile in self._tiles.items():
             dx, dy, dw, dh = defaults[key]
@@ -1015,12 +1110,28 @@ class GlassWidgetsWindow:
                 h = max(tile._min_size[1], min(tile._max_size[1], int(rec.get("h", dh))))
                 x = int(rec.get("x", dx))
                 y = int(rec.get("y", dy))
-                if avail and (x + 60 < avail.x() or x > avail.right() - 60 or y + 40 < avail.y() or y > avail.bottom() - 40):
-                    x, y = dx, dy
+                truly_offscreen = (
+                    x + 50 < avail.x()
+                    or x > avail.x() + avail.width() - 50
+                    or y + 40 < avail.y()
+                    or y > avail.y() + avail.height() - 40
+                )
+                if truly_offscreen:
+                    x, y, w, h = dx, dy, dw, dh
+                else:
+                    w = min(w, max(tile._min_size[0], avail.width() - 12))
+                    h = min(h, max(tile._min_size[1], avail.height() - 12))
+                    x = max(avail.x() + 4, min(avail.x() + avail.width() - w - 4, x))
+                    y = max(avail.y() + 4, min(avail.y() + avail.height() - h - 4, y))
             else:
                 x, y, w, h = dx, dy, dw, dh
             tile.resize(w, h)
             tile.move(x, y)
+
+    def ensure_on_screen(self):
+        self._restore_all_layouts()
+        if self._visible_master:
+            self.apply_widget_visibility()
 
     def _is_tile_enabled(self, key: str) -> bool:
         tile = self._tiles[key]
@@ -1030,51 +1141,73 @@ class GlassWidgetsWindow:
         return enabled
 
     def _apply_locked_stack(self):
-        screen = QApplication.primaryScreen()
-        avail = screen.availableGeometry() if screen else None
-        col_w = 316
+        bounds = self._safe_screen_bounds()
+        avail, safe_left, safe_top, safe_right, safe_bottom = bounds
+        usable_w = safe_right - safe_left
+        usable_h = safe_bottom - safe_top
         gap = 8
-        rx = (avail.right() - col_w - 16) if avail else 1170
-        y = (avail.y() + 16) if avail else 24
 
-        for key, h in (("clock", 102), ("weather", 86), ("system", 134)):
-            if self._is_tile_enabled(key):
-                self._tiles[key].resize(col_w, h)
-                self._tiles[key].move(rx, y)
-                y += h + gap
+        if usable_h >= 880 and usable_w >= 1100:
+            col_w = 316
+            rx = safe_right - col_w - 6
+            y = safe_top + 2
 
-        show_m = self._is_tile_enabled("media")
-        show_b = self._is_tile_enabled("battery")
-        if show_m and show_b:
-            self._tiles["media"].resize(212, 114)
-            self._tiles["media"].move(rx, y)
-            self._tiles["battery"].resize(96, 114)
-            self._tiles["battery"].move(rx + 220, y)
-            y += 114 + gap
-        elif show_m:
-            self._tiles["media"].resize(col_w, 114)
-            self._tiles["media"].move(rx, y)
-            y += 114 + gap
-        elif show_b:
-            self._tiles["battery"].resize(col_w, 114)
-            self._tiles["battery"].move(rx, y)
-            y += 114 + gap
+            for key, h in (("clock", 102), ("weather", 86), ("system", 134)):
+                if self._is_tile_enabled(key):
+                    x, ty, w, th = self._clamp_tile_rect(key, rx, y, col_w, h, bounds)
+                    self._tiles[key].resize(w, th)
+                    self._tiles[key].move(x, ty)
+                    y = ty + th + gap
 
-        if self._is_tile_enabled("calendar"):
-            cal_h = 456 if self._settings.get("widget_todo", True) else 264
-            self._tiles["calendar"].resize(col_w, cal_h)
-            self._tiles["calendar"].move(rx, y)
+            show_m = self._is_tile_enabled("media")
+            show_b = self._is_tile_enabled("battery")
+            if show_m and show_b:
+                mx, my, mw, mh = self._clamp_tile_rect("media", rx, y, 212, 114, bounds)
+                bx, by, bw, bh = self._clamp_tile_rect("battery", rx + 220, y, 96, 114, bounds)
+                self._tiles["media"].resize(mw, mh)
+                self._tiles["media"].move(mx, my)
+                self._tiles["battery"].resize(bw, bh)
+                self._tiles["battery"].move(bx, by)
+                y = my + mh + gap
+            elif show_m:
+                mx, my, mw, mh = self._clamp_tile_rect("media", rx, y, col_w, 114, bounds)
+                self._tiles["media"].resize(mw, mh)
+                self._tiles["media"].move(mx, my)
+                y = my + mh + gap
+            elif show_b:
+                bx, by, bw, bh = self._clamp_tile_rect("battery", rx, y, col_w, 114, bounds)
+                self._tiles["battery"].resize(bw, bh)
+                self._tiles["battery"].move(bx, by)
+                y = by + bh + gap
 
-        if self._is_tile_enabled("favorites"):
-            top_y = (avail.y() + 16) if avail else 24
-            self._tiles["favorites"].resize(204, 198)
-            self._tiles["favorites"].move(max(12, rx - 204 - gap), top_y)
+            if self._is_tile_enabled("calendar"):
+                cal_h = 456 if self._settings.get("widget_todo", True) else 264
+                cal_h = min(cal_h, max(300, safe_bottom - y))
+                cx, cy, cw, ch = self._clamp_tile_rect("calendar", rx, y, col_w, cal_h, bounds)
+                self._tiles["calendar"].resize(cw, ch)
+                self._tiles["calendar"].move(cx, cy)
 
-        if self._is_tile_enabled("searchbar"):
-            cx = (avail.x() + (avail.width() - 368) // 2) if avail else 500
-            sy = (avail.y() + 74) if avail else 82
-            self._tiles["searchbar"].resize(368, 92)
-            self._tiles["searchbar"].move(cx, sy)
+            fav_x = max(safe_left, rx - 204 - gap)
+            if self._is_tile_enabled("favorites"):
+                fx, fy, fw, fh = self._clamp_tile_rect("favorites", fav_x, safe_top + 2, 204, 198, bounds)
+                self._tiles["favorites"].resize(fw, fh)
+                self._tiles["favorites"].move(fx, fy)
+
+            if self._is_tile_enabled("searchbar"):
+                sb_w = 368
+                sx = avail.x() + (avail.width() - sb_w) // 2
+                if self._is_tile_enabled("favorites") and sx + sb_w > fav_x - gap:
+                    sx = max(safe_left, fav_x - sb_w - gap)
+                sx, sy, sw, sh = self._clamp_tile_rect("searchbar", sx, safe_top + 58, sb_w, 92, bounds)
+                self._tiles["searchbar"].resize(sw, sh)
+                self._tiles["searchbar"].move(sx, sy)
+        else:
+            defaults = self._default_positions()
+            for key, tile in self._tiles.items():
+                if self._is_tile_enabled(key):
+                    x, y, w, h = defaults[key]
+                    tile.resize(w, h)
+                    tile.move(x, y)
 
     def _other_visible_tiles(self, tile: FloatingWidgetTile):
         return [t for k, t in self._tiles.items() if t is not tile and self._is_tile_enabled(k)]
@@ -1235,12 +1368,14 @@ class GlassWidgetsWindow:
         self._refresh_lock_badge()
         for key, tile in self._tiles.items():
             want = self._visible_master and self._is_tile_enabled(key)
-            if want and not tile.isVisible():
-                tile.show()
-            elif not want and tile.isVisible():
-                tile.hide()
             if want:
+                if tile.windowState() & Qt.WindowMinimized:
+                    tile.setWindowState(tile.windowState() & ~Qt.WindowMinimized)
+                if not tile.isVisible():
+                    tile.show()
                 tile.update()
+            elif tile.isVisible():
+                tile.hide()
 
     def on_tile_resized(self, key: str):
         tile = self._tiles.get(key)
@@ -1930,11 +2065,19 @@ class GlassWidgetsWindow:
             b_clr = theme.t("danger") if (snap.battery_percent <= 20 and not snap.is_charging) else theme.t("ok")
             self._batt_ring.set_value(float(snap.battery_percent), b_clr)
             self._batt_pct.setText(f"{snap.battery_percent}%")
-            self._batt_mode.setText("Mengisi" if snap.is_charging else "Baterai")
+            if snap.is_charging:
+                self._batt_mode.setText("Penuh" if snap.battery_percent >= 100 else "Mengisi")
+            else:
+                self._batt_mode.setText("Baterai")
         else:
             self._batt_ring.set_value(100.0, acc)
             self._batt_pct.setText("AC")
             self._batt_mode.setText("Listrik")
+
+        batt_sig = (snap.has_battery, snap.battery_percent, snap.is_charging)
+        if getattr(self, "_last_batt_sig", None) != batt_sig:
+            self._last_batt_sig = batt_sig
+            self._tiles["battery"].update()
 
         if active_media is not None:
             self._media_playing = active_media.is_playing

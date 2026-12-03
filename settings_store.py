@@ -79,6 +79,7 @@ def default_settings():
         "theme_preset": "acid_mint",
         "custom_accent": "",
         "glass_opacity": 196,
+        "widget_opacity": -1,
         "glass_radius": 18,
         "glass_sheen": True,
         "ui_animations": True,
@@ -141,6 +142,7 @@ def default_settings():
         "widget_layouts": {},
         "dock_overlay_taskbar": True,
         "dock_auto_hide_win_taskbar": True,
+        "dock_dodge_windows": True,
         "dock_width_percent": 100,
         "dock_height_px": 52,
         "dock_show_clock": True,
@@ -321,8 +323,10 @@ def load_settings():
                         if st or col:
                             clean_ts[tk] = {"style": st, "color": col}
                 merged["widget_tile_styles"] = clean_ts
-            elif key == "glass_opacity" and isinstance(val, int):
-                merged[key] = max(135, min(252, val))
+            elif key == "glass_opacity" and isinstance(val, int) and not isinstance(val, bool):
+                merged[key] = max(0, min(255, val))
+            elif key == "widget_opacity" and isinstance(val, int) and not isinstance(val, bool):
+                merged[key] = -1 if val < 0 else max(0, min(255, val))
             elif key == "glass_radius" and isinstance(val, int):
                 merged[key] = max(8, min(26, val))
             elif key == "lyrics_offset_ms" and isinstance(val, int) and not isinstance(val, bool):
@@ -380,6 +384,7 @@ PROFILE_EXPORT_KEYS = (
     "theme_preset",
     "custom_accent",
     "glass_opacity",
+    "widget_opacity",
     "glass_radius",
     "glass_sheen",
     "ui_animations",
@@ -392,6 +397,7 @@ PROFILE_EXPORT_KEYS = (
     "dock_height_px",
     "dock_overlay_taskbar",
     "dock_auto_hide_win_taskbar",
+    "dock_dodge_windows",
     "dock_show_search",
     "dock_show_notes",
     "dock_show_color_picker",
@@ -493,8 +499,10 @@ def import_profile_from_file(target_settings: dict, file_path: str):
                         if st or col:
                             clean_ts[tk] = {"style": st, "color": col}
                 target_settings[k] = clean_ts
-            elif k == "glass_opacity" and isinstance(v, int):
-                target_settings[k] = max(135, min(252, v))
+            elif k == "glass_opacity" and isinstance(v, int) and not isinstance(v, bool):
+                target_settings[k] = max(0, min(255, v))
+            elif k == "widget_opacity" and isinstance(v, int) and not isinstance(v, bool):
+                target_settings[k] = -1 if v < 0 else max(0, min(255, v))
             elif k == "glass_radius" and isinstance(v, int):
                 target_settings[k] = max(8, min(26, v))
             elif k == "lyrics_offset_ms" and isinstance(v, int) and not isinstance(v, bool):
