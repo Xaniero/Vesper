@@ -334,6 +334,83 @@ class CenterHairlineDivider(QWidget):
         p.end()
 
 
+class MiniStatIcon(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._percent = 100.0
+        self._has_battery = True
+        self._charging = False
+        self._light_bg = False
+        self.setFixedSize(23, 14)
+
+    def set_state(self, percent: float, has_battery: bool, charging: bool = False):
+        p = max(0.0, min(100.0, float(percent)))
+        hb = bool(has_battery)
+        ch = bool(charging)
+        if abs(p - self._percent) >= 0.5 or hb != self._has_battery or ch != self._charging:
+            self._percent = p
+            self._has_battery = hb
+            self._charging = ch
+            self.update()
+
+    def set_light_surface(self, is_light: bool):
+        lb = bool(is_light)
+        if lb != self._light_bg:
+            self._light_bg = lb
+            self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        fg_hex = "#101418" if self._light_bg else theme.t("text_primary")
+        if not self._has_battery:
+            pix = theme.draw_vector_icon("cpu", 13, fg_hex)
+            p.drawPixmap((self.width() - pix.width()) // 2, (self.height() - pix.height()) // 2, pix)
+            p.end()
+            return
+
+        fg = QColor(fg_hex)
+        rim = QColor(fg.red(), fg.green(), fg.blue(), 190)
+        body = QRectF(1.0, 1.8, 17.6, 10.4)
+        p.setPen(QPen(rim, 1.25))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(body, 2.8, 2.8)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(rim)
+        p.drawRoundedRect(QRectF(19.6, 4.6, 2.1, 4.8), 1.0, 1.0)
+
+        if self._charging:
+            fill_col = QColor("#059669" if self._light_bg else theme.t("ok"))
+        elif self._percent <= 15.0:
+            fill_col = QColor(theme.t("danger"))
+        elif self._percent <= 25.0:
+            fill_col = QColor(theme.t("warn"))
+        else:
+            fill_col = QColor(fg.red(), fg.green(), fg.blue(), 225)
+
+        pad = 2.0
+        max_w = body.width() - pad * 2.0
+        fill_w = max(1.6, max_w * (self._percent / 100.0)) if self._percent > 0.0 else 0.0
+        if fill_w > 0.0:
+            p.setBrush(fill_col)
+            p.drawRoundedRect(QRectF(body.left() + pad, body.top() + pad, fill_w, body.height() - pad * 2.0), 1.3, 1.3)
+
+        if self._charging:
+            bolt = QPainterPath()
+            bolt.moveTo(10.8, 3.2)
+            bolt.lineTo(7.4, 7.3)
+            bolt.lineTo(9.9, 7.3)
+            bolt.lineTo(8.9, 10.8)
+            bolt.lineTo(12.4, 6.6)
+            bolt.lineTo(9.9, 6.6)
+            bolt.closeSubpath()
+            p.setBrush(QColor("#FFFFFF" if not self._light_bg else "#0B0E12"))
+            p.setPen(Qt.NoPen)
+            p.drawPath(bolt)
+        p.end()
+
+
 class ClickableSeekSlider(QSlider):
     def __init__(self, on_jump):
         super().__init__(Qt.Horizontal)
@@ -361,7 +438,7 @@ class MinimalVolumeBar(QWidget):
         self._light_bg = False
         self._hovered = False
         self._dragging = False
-        self.setFixedSize(18, 66)
+        self.setFixedSize(24, 84)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
 
@@ -445,7 +522,7 @@ class MinimalVolumeBar(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         w, h = float(self.width()), float(self.height())
         active = self._hovered or self._dragging
-        bar_w = 6.5 if active else 4.2
+        bar_w = 9.5 if active else 7.0
         rad = bar_w / 2.0
         pad = 3.0
         track_h = max(8.0, h - pad * 2.0)
@@ -538,6 +615,7 @@ class AppleMusicLyricsView(QWidget):
         self._base_pos = 0.0
         self._base_ts = time.monotonic()
         self._duration = 0.0
+        self._source_offset_sec = 0.0
         self._is_playing = False
         self._active_idx = -1
         self._scroll_y = 0.0
@@ -551,7 +629,7 @@ class AppleMusicLyricsView(QWidget):
         self.setMinimumHeight(110)
 
         self._tick = QTimer(self)
-        self._tick.setInterval(33)
+        self._tick.setInterval(16)
         self._tick.timeout.connect(self._on_frame)
 
         self._resume_timer = QTimer(self)
@@ -574,10 +652,11 @@ class AppleMusicLyricsView(QWidget):
         self._sync_timer()
         self.update()
 
-    def set_lyrics_state(self, track_key: str, synced_lines: list, pos_sec: float, dur_sec: float, is_playing: bool):
+    def set_lyrics_state(self, track_key: str, synced_lines: list, pos_sec: float, dur_sec: float, is_playing: bool, source_offset_sec: float = 0.0):
         now = time.monotonic()
         incoming_pos = max(0.0, float(pos_sec or 0.0))
         was_playing = self._is_playing
+        self._source_offset_sec = float(source_offset_sec or 0.0)
         changed_track = (track_key != self._track_key or len(synced_lines) != len(self._lines))
         if changed_track:
             self._track_key = track_key
@@ -589,11 +668,11 @@ class AppleMusicLyricsView(QWidget):
         elif was_playing and is_playing:
             cur_raw = self._raw_live_pos()
             drift = incoming_pos - cur_raw
-            if abs(drift) >= 0.45:
+            if abs(drift) >= 0.12:
                 self._base_pos = incoming_pos
                 self._base_ts = now
-            elif abs(drift) >= 0.08:
-                self._base_pos = max(0.0, cur_raw + drift * 0.40)
+            elif abs(drift) >= 0.025:
+                self._base_pos = max(0.0, cur_raw + drift * 0.75)
                 self._base_ts = now
         else:
             self._base_pos = incoming_pos
@@ -636,7 +715,7 @@ class AppleMusicLyricsView(QWidget):
         return max(0.0, pos)
 
     def _live_pos(self) -> float:
-        offset_sec = float(self._settings.get("lyrics_offset_ms", 0) or 0) / 1000.0
+        offset_sec = self._source_offset_sec + (float(self._settings.get("lyrics_offset_ms", 0) or 0) / 1000.0)
         pos = max(0.0, self._raw_live_pos() + offset_sec)
         if self._duration > 0.0:
             pos = min(self._duration, pos)
@@ -661,10 +740,10 @@ class AppleMusicLyricsView(QWidget):
     def _compute_layout(self, width: int):
         max_w = max(80, width - 12)
         f_act = QFont(theme.FONT_UI, 10)
-        f_act.setPixelSize(13)
+        f_act.setPixelSize(15)
         f_act.setWeight(QFont.Bold)
         f_dim = QFont(theme.FONT_UI, 10)
-        f_dim.setPixelSize(11)
+        f_dim.setPixelSize(12)
         f_dim.setWeight(QFont.Medium)
         fm_act = QFontMetrics(f_act)
         fm_dim = QFontMetrics(f_dim)
@@ -702,7 +781,7 @@ class AppleMusicLyricsView(QWidget):
         pos = self._live_pos()
         idx = -1
         for i, (ts, _txt) in enumerate(self._lines):
-            if ts <= pos + 0.06:
+            if ts <= pos + 0.08:
                 idx = i
             else:
                 break
@@ -738,12 +817,12 @@ class AppleMusicLyricsView(QWidget):
             return
         self._recompute_active_and_target(snap_scroll=False)
         diff = self._target_scroll_y - self._scroll_y
-        if abs(diff) > 0.35:
-            self._scroll_y += diff * 0.20
+        if abs(diff) > 0.5:
+            self._scroll_y += diff * 0.42
         else:
             self._scroll_y = self._target_scroll_y
         self.update()
-        if not self._is_playing and abs(self._target_scroll_y - self._scroll_y) <= 0.35:
+        if not self._is_playing and abs(self._target_scroll_y - self._scroll_y) <= 0.5:
             self._tick.stop()
 
     def _resume_auto_follow(self):
@@ -799,14 +878,33 @@ class AppleMusicLyricsView(QWidget):
             self.update()
         super().leaveEvent(event)
 
-    def mouseReleaseEvent(self, event):
+    def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and self._lines:
             pos = event.position()
             for rect, _idx, ts in self._hitboxes:
-                if rect.contains(pos) and ts is not None and self._on_click_ts:
-                    self._on_click_ts(ts)
+                if rect.contains(pos) and ts is not None:
+                    self._press_ts = ts
                     event.accept()
                     return
+        self._press_ts = None
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._lines:
+            pos = event.position()
+            clicked_ts = None
+            for rect, _idx, ts in self._hitboxes:
+                if rect.contains(pos) and ts is not None:
+                    clicked_ts = ts
+                    break
+            if clicked_ts is None:
+                clicked_ts = getattr(self, "_press_ts", None)
+            self._press_ts = None
+            if clicked_ts is not None and self._on_click_ts:
+                self._on_click_ts(clicked_ts)
+                event.accept()
+                return
+        self._press_ts = None
         super().mouseReleaseEvent(event)
 
     def set_light_surface(self, is_light: bool):
@@ -822,7 +920,7 @@ class AppleMusicLyricsView(QWidget):
 
         if not self._lines:
             f1 = QFont(theme.FONT_UI, 10)
-            f1.setPixelSize(13)
+            f1.setPixelSize(14)
             f1.setWeight(QFont.Bold)
             p.setFont(f1)
             p.setPen(QColor(fg[0], fg[1], fg[2], 215))
@@ -830,7 +928,7 @@ class AppleMusicLyricsView(QWidget):
             p.drawText(QRectF(2, cy - 18, w - 4, 24), Qt.AlignVCenter | Qt.AlignLeft, self._placeholder_title)
             if self._placeholder_sub:
                 f2 = QFont(theme.FONT_UI, 10)
-                f2.setPixelSize(11)
+                f2.setPixelSize(12)
                 p.setFont(f2)
                 p.setPen(QColor(fg[0], fg[1], fg[2], 125))
                 p.drawText(QRectF(2, cy + 6, w - 4, 24), Qt.AlignVCenter | Qt.AlignLeft, self._placeholder_sub)
@@ -841,16 +939,17 @@ class AppleMusicLyricsView(QWidget):
         anim_on = bool(self._settings.get("lyrics_animations", True))
         pos = self._live_pos()
 
-        # Progress ratio (0..1) of the active lyric line for Apple Music fill sweep
         sweep_ratio = 1.0
         if anim_on and 0 <= self._active_idx < len(self._lines):
-            cur_ts = self._lines[self._active_idx][0]
+            cur_ts, cur_txt = self._lines[self._active_idx]
             if self._active_idx + 1 < len(self._lines):
                 nxt_ts = self._lines[self._active_idx + 1][0]
             else:
-                nxt_ts = max(cur_ts + 4.0, self._duration)
-            span = max(0.55, min(9.5, (nxt_ts - cur_ts) * 0.92))
-            sweep_ratio = max(0.0, min(1.0, (pos - cur_ts) / span))
+                nxt_ts = max(cur_ts + 3.2, self._duration)
+            gap = max(0.35, nxt_ts - cur_ts)
+            vocal_est = max(0.45, len(cur_txt or "") * 0.052)
+            span = max(0.35, min(gap * 0.82, vocal_est))
+            sweep_ratio = max(0.10, min(1.0, 0.10 + 0.90 * ((pos + 0.08 - cur_ts) / span)))
 
         acc = QColor(theme.t("accent"))
         self._hitboxes = []
@@ -881,7 +980,7 @@ class AppleMusicLyricsView(QWidget):
                 filled_px = total_w * sweep_ratio
 
                 # 1. Base upcoming text (soft foreground)
-                p.setPen(QColor(fg[0], fg[1], fg[2], 96 if anim_on else 255))
+                p.setPen(QColor(fg[0], fg[1], fg[2], 150 if anim_on else 255))
                 for li, s in enumerate(wrapped):
                     ly = top_y + li * line_h
                     p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
@@ -981,7 +1080,7 @@ class DynamicIslandWindow(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
-        self.setFixedSize(EXPANDED_DUAL_W + 28, max(EXPANDED_CLIP_H, EXPANDED_AUDIO_H) + 18)
+        self.setFixedSize(EXPANDED_DUAL_W + 28, max(EXPANDED_CLIP_H, EXPANDED_AUDIO_H, EXPANDED_MEDIA_H + 126) + 18)
 
         self._pill = IslandCapsuleFrame(self)
         self._pill.setObjectName("islandPill")
@@ -1066,23 +1165,23 @@ class DynamicIslandWindow(QWidget):
         top = QHBoxLayout()
         top.setSpacing(8)
 
-        self._switch_btn = QPushButton("")
+        self._switch_btn = QPushButton(f"{datetime.now().strftime('%H:%M')}  Vesper")
         self._switch_btn.setMinimumHeight(24)
+        self._switch_btn.setMaximumWidth(156)
         self._switch_btn.setCursor(Qt.PointingHandCursor)
-        self._switch_btn.setToolTip("Klik untuk mengganti aplikasi media yang aktif di Dynamic Island")
-        self._switch_btn.clicked.connect(self._open_media_source_menu)
-        self._switch_btn.hide()
+        self._switch_btn.setToolTip("Sumber media aktif / ganti aplikasi media")
+        self._switch_btn.clicked.connect(self._on_source_pill_clicked)
 
         self._net_icon = QLabel()
         self._net_lbl = QLabel("0.0 MB/s")
 
-        self._stat_track = QFrame()
-        self._stat_track.setFixedSize(72, 5)
-        self._stat_track.setStyleSheet("background: rgba(255,255,255,34); border: none; border-radius: 2px;")
-        self._stat_fill = QFrame(self._stat_track)
-        self._stat_fill.setGeometry(0, 0, 60, 5)
-
+        stat_box = QHBoxLayout()
+        stat_box.setContentsMargins(0, 0, 0, 0)
+        stat_box.setSpacing(4)
+        self._stat_icon = MiniStatIcon()
         self._stat_pct = QLabel("100%")
+        stat_box.addWidget(self._stat_icon)
+        stat_box.addWidget(self._stat_pct)
 
         self._pomo_toggle_btn = QPushButton()
         self._pomo_toggle_btn.setFixedSize(26, 26)
@@ -1112,8 +1211,8 @@ class DynamicIslandWindow(QWidget):
         top.addStretch(1)
         top.addWidget(self._net_icon)
         top.addWidget(self._net_lbl)
-        top.addWidget(self._stat_track)
-        top.addWidget(self._stat_pct)
+        top.addSpacing(4)
+        top.addLayout(stat_box)
         top.addSpacing(4)
         top.addWidget(self._pomo_toggle_btn)
         top.addWidget(self._clip_toggle_btn)
@@ -1121,10 +1220,10 @@ class DynamicIslandWindow(QWidget):
         top.addWidget(self._hide_btn)
         col.addLayout(top)
 
-        self._toast_lbl = QLabel("")
+        self._toast_lbl = QLabel("", self._pill)
         self._toast_lbl.setAlignment(Qt.AlignCenter)
+        self._toast_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._toast_lbl.hide()
-        col.addWidget(self._toast_lbl)
 
         self._body_stack = QStackedWidget()
         self._body_stack.addWidget(self._build_dual_media_lyrics_view())
@@ -1380,9 +1479,9 @@ class DynamicIslandWindow(QWidget):
         groove = "rgba(15,20,28,32)" if light_bg else "rgba(255,255,255,34)"
         handle = "#0F172A" if light_bg else "#FFFFFF"
         return (
-            f"QSlider::groove:horizontal {{ height: 4px; background: {groove}; border-radius: 2px; }} "
-            f"QSlider::sub-page:horizontal {{ background: {accent_hex}; border-radius: 2px; }} "
-            f"QSlider::handle:horizontal {{ width: 11px; height: 11px; margin: -3.5px 0; border-radius: 5.5px; background: {handle}; }}"
+            f"QSlider::groove:horizontal {{ height: 6px; background: {groove}; border-radius: 3px; }} "
+            f"QSlider::sub-page:horizontal {{ background: {accent_hex}; border-radius: 3px; }} "
+            f"QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -4px 0; border-radius: 7px; background: {handle}; }}"
         )
 
     def _apply_audio_view_theme(self, light_bg: bool):
@@ -1398,8 +1497,8 @@ class DynamicIslandWindow(QWidget):
         self._aud_master_card.setStyleSheet(
             f"QFrame#islandMasterCard {{ background: {card_bg}; border: 1px solid {card_bd}; border-radius: 10px; }}"
         )
-        self._aud_master_lbl.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 600;")
-        self._aud_master_pct.setStyleSheet(f"border: none; background: transparent; color: {acc if not light_bg else tp}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;")
+        self._aud_master_lbl.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 12px; font-weight: 600;")
+        self._aud_master_pct.setStyleSheet(f"border: none; background: transparent; color: {acc if not light_bg else tp}; font-family: '{theme.FONT_MONO}'; font-size: 11.5px; font-weight: 700;")
         self._aud_master_slider.setStyleSheet(self._aud_slider_css(acc, light_bg))
         self._aud_master_mute_btn.setStyleSheet(
             f"QPushButton {{ background: {btn_bg}; border: none; border-radius: 7px; }} "
@@ -1410,7 +1509,7 @@ class DynamicIslandWindow(QWidget):
             btn.setStyleSheet(
                 f"QPushButton {{ background: {acc if active else btn_bg}; color: {acc_on if active else ts}; "
                 f"border: 1px solid {acc if active else card_bd}; border-radius: 8px; padding: 4px 8px; "
-                f"font-family: '{theme.FONT_UI}'; font-size: 10.5px; font-weight: 700; }} "
+                f"font-family: '{theme.FONT_UI}'; font-size: 11.5px; font-weight: 700; }} "
                 f"QPushButton:hover {{ background: {acc if active else btn_hov}; }}"
             )
         if self._tab == "audio":
@@ -1469,7 +1568,7 @@ class DynamicIslandWindow(QWidget):
             if not sessions:
                 empty = QLabel("Belum ada aplikasi yang memutar suara.")
                 empty.setAlignment(Qt.AlignCenter)
-                empty.setStyleSheet(f"color: {tm}; font-family: '{theme.FONT_UI}'; font-size: 11px; padding: 20px 8px;")
+                empty.setStyleSheet(f"color: {tm}; font-family: '{theme.FONT_UI}'; font-size: 12px; padding: 20px 8px;")
                 self._aud_col.addWidget(empty)
             else:
                 for sess in sessions:
@@ -1490,7 +1589,7 @@ class DynamicIslandWindow(QWidget):
         if not devices:
             lbl = QLabel("Tidak ada perangkat audio aktif.")
             lbl.setAlignment(Qt.AlignCenter)
-            lbl.setStyleSheet(f"color: {tm}; font-family: '{theme.FONT_UI}'; font-size: 11px; padding: 20px 8px;")
+            lbl.setStyleSheet(f"color: {tm}; font-family: '{theme.FONT_UI}'; font-size: 12px; padding: 20px 8px;")
             self._aud_col.addWidget(lbl)
             return
 
@@ -1507,7 +1606,7 @@ class DynamicIslandWindow(QWidget):
                 f"QPushButton {{ text-align: left; padding: 6px 10px; "
                 f"background: {theme.accent_rgba(34) if is_def else card_bg}; "
                 f"border: 1px solid {theme.accent_rgba(160) if is_def else card_bd}; "
-                f"border-radius: 9px; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: {'700' if is_def else '500'}; }} "
+                f"border-radius: 9px; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 12px; font-weight: {'700' if is_def else '500'}; }} "
                 f"QPushButton:hover {{ background: {theme.accent_rgba(52)}; border-color: {acc}; }}"
             )
             btn.clicked.connect(lambda checked=False, did=dev["id"], fl=flow: self._switch_audio_device(did, fl))
@@ -1549,9 +1648,9 @@ class DynamicIslandWindow(QWidget):
         mid.setSpacing(2)
         top = QHBoxLayout()
         name_lbl = QLabel(sess["name"][:24])
-        name_lbl.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 10.5px; font-weight: 600;")
+        name_lbl.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11.5px; font-weight: 600;")
         pct_lbl = QLabel("Mute" if sess["muted"] else f"{sess['volume']}%")
-        pct_lbl.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 10px;")
+        pct_lbl.setStyleSheet(f"border: none; background: transparent; color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 11px;")
         top.addWidget(name_lbl)
         top.addStretch(1)
         top.addWidget(pct_lbl)
@@ -1689,73 +1788,74 @@ class DynamicIslandWindow(QWidget):
 
         self._handle_line.setStyleSheet(f"background: {theme.accent_rgba(200)}; border-radius: 2px;")
         self._dot.setStyleSheet(f"background: {acc}; border-radius: 3px;")
-        self._track_lbl.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 12px; font-weight: 600;")
+        self._track_lbl.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 13px; font-weight: 600;")
         self._pomo_pill_lbl.setStyleSheet(
             f"color: {acc}; background: {theme.accent_rgba(28)}; border: 1px solid {theme.accent_rgba(110)}; "
-            f"border-radius: 7px; padding: 1px 6px; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;"
+            f"border-radius: 7px; padding: 1px 6px; font-family: '{theme.FONT_MONO}'; font-size: 11.5px; font-weight: 700;"
         )
-        self._clock_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 11.5px; font-weight: 600;")
+        self._clock_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 13px; font-weight: 600;")
 
+        sw_fg = QColor(acc).darker(155).name() if light_bg else acc
+        sw_bg = theme.accent_rgba(34 if light_bg else 24)
         self._switch_btn.setStyleSheet(
-            f"QPushButton {{ color: {acc}; background: {theme.accent_rgba(24)}; border: 1px solid {theme.accent_rgba(110)}; "
-            f"border-radius: 10px; padding: 2px 9px; font-family: '{theme.FONT_UI}'; font-size: 10px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: {theme.accent_rgba(48)}; }}"
+            f"QPushButton {{ color: {sw_fg}; background: {sw_bg}; border: 1px solid {theme.accent_rgba(120)}; "
+            f"border-radius: 11px; padding: 2px 10px; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background: {theme.accent_rgba(52)}; }}"
         )
         self._net_icon.setPixmap(theme.draw_vector_icon("download", 13, tp))
-        self._net_lbl.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 600;")
-        self._stat_track.setStyleSheet(f"background: {bar_bg}; border-radius: 2px;")
-        self._stat_fill.setStyleSheet(f"background: {bar_fill}; border: none; border-radius: 2px;")
-        self._stat_pct.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;")
+        self._net_lbl.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 11.5px; font-weight: 600;")
+        self._stat_icon.set_light_surface(light_bg)
+        self._stat_pct.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 11.5px; font-weight: 700;")
 
         self._refresh_top_action_icons()
         self._toast_lbl.setStyleSheet(
             f"color: {acc_on}; background: {acc}; border-radius: 8px; padding: 3px 10px; "
-            f"font-family: '{theme.FONT_UI}'; font-size: 10.5px; font-weight: 700;"
+            f"font-family: '{theme.FONT_UI}'; font-size: 11.5px; font-weight: 700;"
         )
 
-        self._exp_song.setStyleSheet(f"color: {title_fg}; font-family: '{theme.FONT_UI}'; font-size: 14.5px; font-weight: 700;")
-        self._exp_artist.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_UI}'; font-size: 11.5px;")
-        self._pos_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 10px;")
-        self._dur_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 10px;")
+        self._exp_song.setStyleSheet(f"color: {title_fg}; font-family: '{theme.FONT_UI}'; font-size: 15.5px; font-weight: 700;")
+        self._exp_artist.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_UI}'; font-size: 12.5px;")
+        self._pos_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 11px;")
+        self._dur_lbl.setStyleSheet(f"color: {ts}; font-family: '{theme.FONT_MONO}'; font-size: 11px;")
 
         self._seek_slider.setStyleSheet(
-            f"QSlider::groove:horizontal {{ height: 4px; background: {bar_bg}; border-radius: 2px; }} "
-            f"QSlider::sub-page:horizontal {{ background: {bar_fill}; border-radius: 2px; }} "
-            f"QSlider::handle:horizontal {{ width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; background: {title_fg}; }} "
+            f"QSlider::groove:horizontal {{ height: 6px; background: {bar_bg}; border-radius: 3px; }} "
+            f"QSlider::sub-page:horizontal {{ background: {bar_fill}; border-radius: 3px; }} "
+            f"QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -4px 0; border-radius: 7px; background: {title_fg}; }} "
             "QSlider::handle:horizontal:disabled { width: 0px; height: 0px; margin: 0px; background: transparent; }"
         )
 
         self._lyrics_view.set_light_surface(light_bg)
         self._lyrics_view.update()
-        self._lyrics_plain.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 11.5px; line-height: 1.4;")
+        self._lyrics_plain.setStyleSheet(f"color: {tp}; font-family: '{theme.FONT_UI}'; font-size: 13px; line-height: 1.4;")
 
         self._clip_capture_btn.setStyleSheet(
             f"QPushButton {{ background: {acc}; color: {acc_on}; border: none; border-radius: 9px; padding: 6px 10px; "
-            f"font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 700; }}"
+            f"font-family: '{theme.FONT_UI}'; font-size: 12px; font-weight: 700; }}"
             f"QPushButton:hover {{ background: {theme.t('accent_soft')}; }}"
         )
         self._clip_clear_btn.setStyleSheet(
             f"QPushButton {{ background: {'rgba(0,0,0,16)' if light_bg else 'rgba(255,255,255,14)'}; color: {ts}; border: 1px solid {'rgba(0,0,0,28)' if light_bg else 'rgba(255,255,255,22)'}; "
-            f"border-radius: 9px; padding: 6px 10px; font-family: '{theme.FONT_UI}'; font-size: 11px; }}"
+            f"border-radius: 9px; padding: 6px 10px; font-family: '{theme.FONT_UI}'; font-size: 12px; }}"
             f"QPushButton:hover {{ background: {'rgba(0,0,0,28)' if light_bg else 'rgba(255,255,255,28)'}; color: {tp}; }}"
         )
 
-        self._pomo_phase_lbl.setStyleSheet(f"color: {acc}; font-family: '{theme.FONT_UI}'; font-size: 11px; font-weight: 700; letter-spacing: 0.8px;")
+        self._pomo_phase_lbl.setStyleSheet(f"color: {acc}; font-family: '{theme.FONT_UI}'; font-size: 12px; font-weight: 700; letter-spacing: 0.8px;")
         self._pomo_time_lbl.setStyleSheet(f"color: {title_fg}; font-family: '{theme.FONT_MONO}'; font-size: 30px; font-weight: 700;")
         for pb in self._pomo_preset_btns:
             pb.setStyleSheet(
                 f"QPushButton {{ background: rgba(255,255,255,12); color: {tp}; border: 1px solid rgba(255,255,255,24); "
-                f"border-radius: 8px; padding: 5px 6px; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 600; }} "
+                f"border-radius: 8px; padding: 5px 6px; font-family: '{theme.FONT_MONO}'; font-size: 11.5px; font-weight: 600; }} "
                 f"QPushButton:hover {{ border-color: {acc}; background: {theme.accent_rgba(32)}; }}"
             )
         self._pomo_start_btn.setStyleSheet(
             f"QPushButton {{ background: {acc}; color: {acc_on}; border: none; border-radius: 9px; padding: 7px 14px; "
-            f"font-family: '{theme.FONT_UI}'; font-size: 11.5px; font-weight: 700; }} "
+            f"font-family: '{theme.FONT_UI}'; font-size: 12px; font-weight: 700; }} "
             f"QPushButton:hover {{ background: {theme.t('accent_soft')}; }}"
         )
         self._pomo_reset_btn.setStyleSheet(
             f"QPushButton {{ background: rgba(255,255,255,14); color: {ts}; border: 1px solid rgba(255,255,255,24); "
-            f"border-radius: 9px; padding: 7px 14px; font-family: '{theme.FONT_UI}'; font-size: 11.5px; }} "
+            f"border-radius: 9px; padding: 7px 14px; font-family: '{theme.FONT_UI}'; font-size: 12px; }} "
             f"QPushButton:hover {{ background: rgba(255,255,255,28); color: {tp}; }}"
         )
 
@@ -1833,10 +1933,10 @@ class DynamicIslandWindow(QWidget):
     def _build_vol_flyout(self) -> QFrame:
         box = QFrame(self)
         box.setObjectName("islandVolFlyout")
-        box.setFixedSize(34, 94)
+        box.setFixedSize(42, 116)
         col = QVBoxLayout(box)
-        col.setContentsMargins(4, 6, 4, 6)
-        col.setSpacing(4)
+        col.setContentsMargins(5, 7, 5, 7)
+        col.setSpacing(5)
         col.setAlignment(Qt.AlignHCenter)
 
         self._app_vol_pct = QLabel("100%")
@@ -1884,13 +1984,29 @@ class DynamicIslandWindow(QWidget):
     def _toggle_audio_mode(self):
         self._set_tab("media" if self._tab == "audio" else "audio")
 
+    def _reposition_toast(self):
+        if not self._toast_lbl.isVisible():
+            return
+        pw = self._pill.width()
+        ph = self._pill.height()
+        if pw <= 40 or ph <= 40:
+            return
+        self._toast_lbl.adjustSize()
+        tw = min(pw - 32, max(160, self._toast_lbl.sizeHint().width() + 20))
+        th = max(24, self._toast_lbl.sizeHint().height())
+        tx = (pw - tw) // 2
+        ty = max(8, ph - th - 10)
+        self._toast_lbl.setGeometry(tx, ty, tw, th)
+        self._toast_lbl.raise_()
+
     def show_toast(self, message: str):
         if not message:
             return
         self._toast_text = message
         self._toast_lbl.setText(message)
         self._toast_lbl.show()
-        self._toast_timer.start(1800)
+        self._reposition_toast()
+        self._toast_timer.start(2200)
 
     def _clear_toast(self):
         self._toast_text = ""
@@ -1914,7 +2030,7 @@ class DynamicIslandWindow(QWidget):
             empty = QLabel("Tarik & lepas file/gambar ke Dynamic Island, atau klik '+ Simpan Clipboard Sekarang'.")
             empty.setWordWrap(True)
             empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet(f"color: {theme.t('text_muted')}; font-family: '{theme.FONT_UI}'; font-size: 11px; padding: 24px 10px;")
+            empty.setStyleSheet(f"color: {theme.t('text_muted')}; font-family: '{theme.FONT_UI}'; font-size: 12px; padding: 24px 10px;")
             self._clip_col.addWidget(empty)
             self._clip_col.addStretch(1)
             return
@@ -1954,7 +2070,7 @@ class DynamicIslandWindow(QWidget):
         )
         btn.setStyleSheet(
             f"QPushButton {{ text-align: left; border: none; background: transparent; color: {theme.t('text_primary')}; "
-            f"font-family: '{theme.FONT_UI}'; font-size: 11px; }}"
+            f"font-family: '{theme.FONT_UI}'; font-size: 12px; }}"
             f"QPushButton:hover {{ color: {acc}; }}"
         )
 
@@ -2196,6 +2312,8 @@ class DynamicIslandWindow(QWidget):
         self._state = new_state
         if new_state != "expanded" and hasattr(self, "_vol_flyout"):
             self._vol_flyout.hide()
+        if new_state != "expanded" and hasattr(self, "_toast_lbl"):
+            self._toast_lbl.hide()
         if new_state == "expanded":
             self._expanded_at = time.monotonic()
         if persist:
@@ -2247,16 +2365,36 @@ class DynamicIslandWindow(QWidget):
             return
         if not self._current_media or ts is None:
             return
-        if not self._current_media.can_seek or self._current_media.duration_sec <= 0:
+        offset_sec = float(getattr(self._current_media, "lyric_offset_sec", 0.0) or 0.0) + (
+            float(self._settings.get("lyrics_offset_ms", 0) or 0) / 1000.0
+        )
+        dur = float(self._current_media.duration_sec or 0.0)
+        target_ts = max(0.0, ts - offset_sec)
+        if dur > 0:
+            target_ts = min(dur, target_ts)
+        if not self._current_media.can_seek or dur <= 0:
+            if self._current_media.source == "win32" and hasattr(self._smtc, "set_win32_position"):
+                self._smtc.set_win32_position(target_ts)
+                self._lyrics_view.jump_preview_position(target_ts)
+                if dur > 0:
+                    rem = max(0.0, dur - target_ts)
+                    self._pos_lbl.setText(f"-{format_duration(rem)}")
+                    val = int(round((target_ts / dur) * 1000.0))
+                    self._seek_slider.setValue(max(0, min(1000, val)))
+                else:
+                    self._pos_lbl.setText(format_duration(target_ts))
+                self.show_toast(f"Lirik disinkronkan ke {format_duration(target_ts)} ({self._current_media.app_name} tidak mendukung seek Windows)")
+                return
+            if "foobar" in f"{self._current_media.app_id} {self._current_media.app_name}".lower():
+                self.show_toast("Salin ulang folder verdant & restart foobar2000 untuk seek lirik")
+                return
             self.show_toast(f"{self._current_media.app_name} belum mendukung lompat waktu dari lirik")
             return
-        offset_sec = float(self._settings.get("lyrics_offset_ms", 0) or 0) / 1000.0
-        target_ts = max(0.0, min(self._current_media.duration_sec, ts - offset_sec))
         ok = self._smtc.seek_to(target_ts)
         if ok:
-            rem = max(0.0, self._current_media.duration_sec - target_ts)
+            rem = max(0.0, dur - target_ts)
             self._pos_lbl.setText(f"-{format_duration(rem)}")
-            val = int(round((target_ts / self._current_media.duration_sec) * 1000.0))
+            val = int(round((target_ts / dur) * 1000.0))
             self._seek_slider.setValue(max(0, min(1000, val)))
             self._lyrics_view.jump_preview_position(target_ts)
             QTimer.singleShot(280, self._quick_sync_media)
@@ -2304,6 +2442,18 @@ class DynamicIslandWindow(QWidget):
     def _do_prev(self):
         self._smtc.prev_track()
         QTimer.singleShot(300, self._quick_sync_media)
+
+    def _on_source_pill_clicked(self):
+        if len(self._sessions_list) > 1:
+            self._open_media_source_menu()
+            return
+        if self._current_media is not None:
+            self._on_jump_music()
+            return
+        if self._is_playing:
+            self._set_tab("audio")
+            return
+        self._on_open_settings()
 
     def _open_media_source_menu(self):
         if len(self._sessions_list) <= 1:
@@ -2377,10 +2527,10 @@ class DynamicIslandWindow(QWidget):
         bg = f"rgba({r}, {g}, {b}, {alpha})"
         bd = "rgba(15, 23, 42, 34)" if light_bg else "rgba(255, 255, 255, 36)"
         self._vol_flyout.setStyleSheet(
-            f"QFrame#islandVolFlyout {{ background: {bg}; border: 1px solid {bd}; border-radius: 14px; }}"
+            f"QFrame#islandVolFlyout {{ background: {bg}; border: 1px solid {bd}; border-radius: 16px; }}"
         )
         self._app_vol_slider.set_style_state(light_bg, self._media_audio_muted)
-        self._app_vol_pct.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 8.5px; font-weight: 700;")
+        self._app_vol_pct.setStyleSheet(f"border: none; background: transparent; color: {tp}; font-family: '{theme.FONT_MONO}'; font-size: 10.5px; font-weight: 700;")
 
     def _position_vol_flyout(self):
         pt = self._mute_btn.mapTo(self, QPoint(self._mute_btn.width() // 2, self._mute_btn.height()))
@@ -2529,16 +2679,19 @@ class DynamicIslandWindow(QWidget):
             (current is not None and (current.is_playing or within_hold or keep_expanded_paused))
             or (current is None and audio_emitting)
         )
-        self._switch_btn.setVisible(len(sessions) > 1)
-
         if current is not None and show_media:
             self._is_playing = bool(current.is_playing)
             short_title = current.title if len(current.title) <= 23 else current.title[:22] + "..."
             self._track_lbl.setText(short_title)
             self._exp_song.setText(current.title[:24] + ("..." if len(current.title) > 24 else ""))
             self._exp_artist.setText((current.artist or current.app_name)[:28])
-            self._switch_btn.setText(f"{current.app_name} ({len(sessions)})")
-            art_key = f"{current.app_id}|{current.title}|{len(current.thumbnail_bytes)}"
+            if len(sessions) > 1:
+                self._switch_btn.setText(f"{current.app_name} ({len(sessions)})")
+                self._switch_btn.setToolTip("Klik untuk mengganti aplikasi media yang aktif di Dynamic Island")
+            else:
+                self._switch_btn.setText(current.app_name[:18])
+                self._switch_btn.setToolTip(f"Sumber aktif: {current.app_name} — Klik untuk membuka aplikasinya")
+            art_key = f"{current.app_id}|{current.artist}|{current.title}|{len(current.thumbnail_bytes)}"
             self._mini_disc.set_cover_bytes(current.thumbnail_bytes, art_key)
             self._big_disc.set_cover_bytes(current.thumbnail_bytes, art_key)
 
@@ -2570,6 +2723,7 @@ class DynamicIslandWindow(QWidget):
                     live_pos,
                     current.duration_sec,
                     self._is_playing,
+                    getattr(current, "lyric_offset_sec", 0.0),
                 )
                 self._lyrics_view.show()
                 self._lyrics_scroll.hide()
@@ -2587,6 +2741,8 @@ class DynamicIslandWindow(QWidget):
             self._track_lbl.setText(app_name)
             self._exp_song.setText(app_name)
             self._exp_artist.setText("Sedang memutar audio")
+            self._switch_btn.setText(app_name[:18])
+            self._switch_btn.setToolTip("Audio aktif — Klik untuk membuka Sound Mixer")
             self._lyrics_view.set_placeholder("Audio aktif terdeteksi", "")
             self._mini_disc.set_cover_bytes(b"", "")
             self._big_disc.set_cover_bytes(b"", "")
@@ -2594,6 +2750,8 @@ class DynamicIslandWindow(QWidget):
             self._is_playing = False
             self._exp_song.setText("Tidak ada lagu")
             self._exp_artist.setText("Putar musik untuk cover & lirik")
+            self._switch_btn.setText(f"{datetime.now().strftime('%H:%M')}  Vesper")
+            self._switch_btn.setToolTip("Klik untuk membuka Pengaturan Vesper")
             self._pos_lbl.setText("-00:00")
             self._dur_lbl.setText("00:00")
             self._seek_slider.setValue(0)
@@ -2626,9 +2784,18 @@ class DynamicIslandWindow(QWidget):
         self._clock_lbl.setText(now.strftime("%H:%M"))
         self._net_lbl.setText(_format_speed(getattr(snap, "net_down_bps", 0.0)))
 
-        pct = float(snap.battery_percent) if snap.has_battery else float(snap.cpu_percent)
+        has_batt = bool(getattr(snap, "has_battery", False))
+        charging = bool(getattr(snap, "is_charging", False))
+        pct = float(snap.battery_percent) if has_batt else float(snap.cpu_percent)
+        self._stat_icon.set_state(pct, has_batt, charging)
         self._stat_pct.setText(f"{pct:.0f}%")
-        self._stat_fill.setFixedWidth(max(4, int(round(72.0 * max(0.0, min(100.0, pct)) / 100.0))))
+        tip = (
+            f"Baterai {pct:.0f}%" + (" (Mengisi daya)" if charging else "")
+            if has_batt
+            else f"Penggunaan CPU: {pct:.0f}%"
+        )
+        self._stat_icon.setToolTip(tip)
+        self._stat_pct.setToolTip(tip)
 
         peak = self._volume.get_audio_peak()
         self._apply_media_info(media_sessions, active_media, peak)

@@ -43,6 +43,7 @@ from win32_native import (
     hide_from_alt_tab,
     import_custom_icon_image,
     is_foreground_overlapping_rect,
+    launch_local_executable,
     list_open_taskbar_windows,
     list_running_process_names,
     load_custom_icon_pixmap,
@@ -412,8 +413,12 @@ class DockToolsPopover(QWidget):
             self._weather_btn.setIcon(QIcon(theme.draw_vector_icon("cloud", 13, theme.role_t("dock", "accent_text"))))
         if self._last_snap is not None:
             s = self._last_snap
+            cpu_t = getattr(s, "cpu_temp_c", None)
+            gpu_t = getattr(s, "gpu_temp_c", None)
+            cpu_txt = f"CPU {s.cpu_percent:.0f}%" + (f" {cpu_t:.0f}°" if cpu_t is not None else "")
+            gpu_txt = f"  |  GPU {gpu_t:.0f}°C" if gpu_t is not None else ""
             batt_txt = f"  |  Bat {s.battery_percent}%" if s.has_battery else ""
-            self._sys_btn.setText(f"CPU {s.cpu_percent:.0f}%  |  RAM {s.ram_percent:.0f}%{batt_txt}")
+            self._sys_btn.setText(f"{cpu_txt}{gpu_txt}  |  RAM {s.ram_percent:.0f}%{batt_txt}")
 
     def refresh_dynamic_labels(self):
         clip_n = len(self._dock._clipboard.items())
@@ -2214,7 +2219,7 @@ class FloatingDockWindow(QWidget):
                 return
 
         args_raw = (app.get("args") or "").strip()
-        cmd = [safe_exe]
+        args_list = []
         if args_raw:
             ans = QMessageBox.warning(
                 self,
@@ -2225,12 +2230,10 @@ class FloatingDockWindow(QWidget):
             )
             if ans != QMessageBox.Yes:
                 return
-            cmd.extend(shlex.split(args_raw, posix=False))
+            args_list = shlex.split(args_raw, posix=False)
 
-        try:
-            subprocess.Popen(cmd, shell=False, cwd=os.path.dirname(safe_exe))
-        except Exception as exc:
-            QMessageBox.critical(self, "Vesper Taskbar", f"Gagal membuka aplikasi: {exc}")
+        if not launch_local_executable(safe_exe, args_list):
+            QMessageBox.critical(self, "Vesper Taskbar", f"Gagal membuka aplikasi: {safe_exe}")
 
     def _prompt_add_app(self):
         dlg = AppPickerDialog(None, allow_uwp=True)
@@ -2252,8 +2255,12 @@ class FloatingDockWindow(QWidget):
             self._tools_popover.update_status(wsnap=wsnap)
 
     def update_snapshot(self, snap, active_media=None):
-        self._cpu_pill.set_metric(snap.cpu_percent, f"CPU Usage: {snap.cpu_percent:.1f}% (klik: Task Manager)")
-        self._gpu_pill.set_metric(snap.gpu_percent, f"{snap.gpu_detail} (klik: Task Manager)")
+        cpu_t = getattr(snap, "cpu_temp_c", None)
+        gpu_t = getattr(snap, "gpu_temp_c", None)
+        cpu_t_txt = f"  |  Suhu: {cpu_t:.0f}°C" if cpu_t is not None else ""
+        gpu_t_txt = f"  |  Suhu: {gpu_t:.0f}°C" if gpu_t is not None else ""
+        self._cpu_pill.set_metric(snap.cpu_percent, f"CPU Usage: {snap.cpu_percent:.1f}%{cpu_t_txt} (klik: Task Manager)")
+        self._gpu_pill.set_metric(snap.gpu_percent, f"{snap.gpu_detail}{gpu_t_txt} (klik: Task Manager)")
         self._ram_pill.set_metric(
             snap.ram_percent,
             f"RAM: {snap.ram_used_gb:.1f} GB / {snap.ram_total_gb:.0f} GB ({snap.ram_percent:.0f}%) (klik: Task Manager)",

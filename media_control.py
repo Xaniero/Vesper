@@ -3,8 +3,10 @@ from dataclasses import dataclass, field
 import json
 import os
 import re
+import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -18,6 +20,7 @@ from win32_native import (
     VK_MEDIA_PLAY_PAUSE,
     VK_MEDIA_PREV_TRACK,
     find_app_window,
+    list_open_taskbar_windows,
     send_app_media_command,
     send_global_media_key,
 )
@@ -44,6 +47,89 @@ ALLOWED_LYRIC_HOSTS = ("lrclib.net",)
 MAX_ART_BYTES = 512 * 1024
 MAX_JSON_BYTES = 1024 * 1024
 BROWSER_KEYS = ("brave", "chrome", "msedge", "firefox", "opera", "vivaldi", "arc", "zen", "waterfox")
+DESKTOP_PLAYER_KEYS = (
+    "foobar2000", "foobar", "musicbee", "aimp", "vlc", "winamp",
+    "mediamonkey", "potplayer", "potplayermini", "potplayermini64",
+    "dopamine", "strawberry", "clementine", "qmmp", "audacious", "mpv",
+)
+ARTIST_FIRST_PLAYERS = ("foobar", "aimp", "vlc", "winamp", "potplayer", "mediamonkey", "mpv", "strawberry", "clementine", "qmmp", "audacious")
+AUDIO_EXT_RE = re.compile(r"\.(flac|mp3|m4a|opus|ogg|wav|aac|alac|wma|ape|wv|dsf|dff)$", re.IGNORECASE)
+LEADING_TRACK_NUM_RE = re.compile(r"^\d{1,3}\s*(?:\.|-|\))\s+")
+FOOBAR_BRIDGE_STATE = os.path.join(tempfile.gettempdir(), "vesper_fb2k_state.json")
+FOOBAR_BRIDGE_CMD = os.path.join(tempfile.gettempdir(), "vesper_fb2k_cmd.json")
+FOOBAR_BRIDGE_LYRICS = os.path.join(tempfile.gettempdir(), "vesper_fb2k_lyrics.json")
+_FB_LYRICS_CACHE = {"mtime": -1.0, "data": None}
+
+
+def _read_foobar_bridge_lyrics():
+    try:
+        if not os.path.isfile(FOOBAR_BRIDGE_LYRICS):
+            return None
+        mt = os.path.getmtime(FOOBAR_BRIDGE_LYRICS)
+        if mt == _FB_LYRICS_CACHE["mtime"] and _FB_LYRICS_CACHE["data"] is not None:
+            return _FB_LYRICS_CACHE["data"]
+        with open(FOOBAR_BRIDGE_LYRICS, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        rows = []
+        for item in data.get("lines") or []:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                rows.append((float(item[0]), str(item[1])))
+        parsed = {
+            "path": str(data.get("path") or ""),
+            "title": str(data.get("title") or ""),
+            "synced": rows,
+            "plain": str(data.get("plain") or ""),
+        }
+        _FB_LYRICS_CACHE["mtime"] = mt
+        _FB_LYRICS_CACHE["data"] = parsed
+        return parsed
+    except Exception:
+        return None
+
+
+def _is_foobar_info(info) -> bool:
+    if info is None:
+        return False
+    ident = f"{getattr(info, 'app_id', '')} {getattr(info, 'app_name', '')}".lower()
+    return "foobar" in ident
+
+
+def _read_foobar_bridge_state():
+    try:
+        if not os.path.isfile(FOOBAR_BRIDGE_STATE):
+            return None
+        age_mtime = abs(time.time() - os.path.getmtime(FOOBAR_BRIDGE_STATE))
+        if age_mtime > 8.0:
+            return None
+        with open(FOOBAR_BRIDGE_STATE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        ts_ms = float(data.get("ts") or 0.0)
+        if ts_ms > 0.0 and abs(time.time() - ts_ms / 1000.0) > 8.0:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _send_foobar_bridge_seek(seconds: float) -> bool:
+    try:
+        payload = {
+            "id": str(time.time_ns()),
+            "cmd": "seek",
+            "sec": round(max(0.0, float(seconds)), 3),
+            "ts": int(time.time() * 1000),
+        }
+        tmp_path = FOOBAR_BRIDGE_CMD + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp_path, FOOBAR_BRIDGE_CMD)
+        return True
+    except Exception:
+        return False
 
 
 def format_duration(sec: float) -> str:
@@ -85,7 +171,9 @@ def parse_lrc(lrc_text: str):
 
 
 def _clean_search_piece(text: str) -> str:
-    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text or "")
+    s = AUDIO_EXT_RE.sub("", (text or "").strip())
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", s)
+    s = LEADING_TRACK_NUM_RE.sub("", s.strip())
     s = re.sub(r"\b(feat\.?|ft\.?|official\s+video|official\s+audio|lyrics?|mv|hd|4k)\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -105,6 +193,7 @@ class MediaSessionInfo:
     title: str
     artist: str
     is_playing: bool
+    album: str = ""
     source: str = "smtc"
     hwnd: int = 0
     thumbnail_bytes: bytes = b""
@@ -113,6 +202,7 @@ class MediaSessionInfo:
     duration_sec: float = 0.0
     captured_monotonic: float = 0.0
     can_seek: bool = False
+    lyric_offset_sec: float = 0.0
     synced_lyrics: list = field(default_factory=list)
     plain_lyrics: str = ""
 
@@ -183,10 +273,19 @@ def _is_browser_id(app_id_or_key: str) -> bool:
     return any(b in low for b in BROWSER_KEYS)
 
 
+def _is_desktop_player_id(app_id_or_key: str) -> bool:
+    low = (app_id_or_key or "").lower()
+    return any(p in low for p in DESKTOP_PLAYER_KEYS)
+
+
 def _parse_window_track_title(window_title: str, app_name: str):
     raw = (window_title or "").strip()
+    app_low = (app_name or "").lower()
+    raw = re.sub(r"\s*\[foobar2000[^\]]*\]\s*$", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"\s*\[(paused|stopped)\]\s*$", "", raw, flags=re.IGNORECASE).strip()
     strip_suffixes = [
         f" - {app_name}", f" — {app_name}", f" | {app_name}",
+        " - foobar2000", " - VLC media player", " - AIMP", " - MusicBee", " - Winamp",
         " - Brave", " - Google Chrome", " - Microsoft Edge", " - Mozilla Firefox",
         " - Opera", " - Vivaldi", " - YouTube Music", " - YouTube", " - SoundCloud",
         " | Spotify", " - Spotify",
@@ -195,18 +294,40 @@ def _parse_window_track_title(window_title: str, app_name: str):
         for suf in strip_suffixes:
             if raw.lower().endswith(suf.lower()):
                 raw = raw[:-len(suf)].strip()
-    if not raw or raw.lower() == app_name.lower():
+    if not raw or raw.lower() == app_low or raw.lower().startswith("foobar2000"):
         return app_name, ""
+
+    fb_album = re.match(r"^(.+?)\s+-\s+\[[^\]]+\]\s+(.+)$", raw)
+    if fb_album:
+        artist = fb_album.group(1).strip()
+        title_part = fb_album.group(2).strip()
+        if " // " in title_part:
+            tp_left, tp_right = title_part.split(" // ", 1)
+            title_part = tp_left.strip()
+            if tp_right.strip():
+                artist = tp_right.strip()
+        title_part = AUDIO_EXT_RE.sub("", title_part).strip()
+        title_part = LEADING_TRACK_NUM_RE.sub("", title_part).strip()
+        return title_part or app_name, artist
+
     if " - " in raw:
         parts = raw.split(" - ", 1)
         left, right = parts[0].strip(), parts[1].strip()
+        right_clean = AUDIO_EXT_RE.sub("", right).strip()
+        if any(p in app_low for p in ARTIST_FIRST_PLAYERS):
+            left_clean = LEADING_TRACK_NUM_RE.sub("", left).strip()
+            if " // " in right_clean:
+                r_title, r_art = right_clean.split(" // ", 1)
+                return r_title.strip(), r_art.strip() or left_clean
+            return right_clean, left_clean
         if ";" in left or "," in left:
-            return right, left
-        return left, right
+            return right_clean, left
+        return AUDIO_EXT_RE.sub("", left).strip(), right_clean
     if " • " in raw:
         parts = raw.split(" • ", 1)
-        return parts[0].strip(), parts[1].strip()
-    return raw, ""
+        return AUDIO_EXT_RE.sub("", parts[0].strip()).strip(), parts[1].strip()
+    clean_single = LEADING_TRACK_NUM_RE.sub("", AUDIO_EXT_RE.sub("", raw).strip()).strip()
+    return clean_single or app_name, ""
 
 
 def _read_musicbee_local_art() -> bytes:
@@ -303,12 +424,13 @@ def _fetch_lrclib_entry(title: str, artist: str, target_duration: float = 0.0):
     # 2. Structured search scored by closest duration + title/artist accuracy
     search_urls = []
     if prim_a:
-        search_urls.append("https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": clean_t, "artist_name": prim_a}))
-        search_urls.append("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": f"{prim_a} {clean_t}"}))
+        search_urls.append(("normal", "https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": clean_t, "artist_name": prim_a})))
+        search_urls.append(("normal", "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": f"{prim_a} {clean_t}"})))
+        search_urls.append(("swapped", "https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": prim_a, "artist_name": clean_t})))
     else:
-        search_urls.append("https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": clean_t}))
+        search_urls.append(("normal", "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": clean_t})))
 
-    for url in search_urls:
+    for mode, url in search_urls:
         raw = _safe_https_get(url, ALLOWED_LYRIC_HOSTS, MAX_JSON_BYTES)
         if not raw:
             continue
@@ -316,7 +438,9 @@ def _fetch_lrclib_entry(title: str, artist: str, target_duration: float = 0.0):
             rows = json.loads(raw.decode("utf-8", errors="replace"))
             if not isinstance(rows, list) or not rows:
                 continue
-            best = _pick_best_lrclib_row(rows, clean_t, prim_a, target_duration)
+            cand_t = prim_a if mode == "swapped" else clean_t
+            cand_a = clean_t if mode == "swapped" else prim_a
+            best = _pick_best_lrclib_row(rows, cand_t, cand_a, target_duration)
             if best is not None:
                 return (
                     parse_lrc(best.get("syncedLyrics") or ""),
@@ -327,6 +451,197 @@ def _fetch_lrclib_entry(title: str, artist: str, target_duration: float = 0.0):
             continue
 
     return [], "", 0.0
+
+
+_JUNK_ART_HARD_RE = re.compile(
+    r"\b(karaoke|in the style of|originally performed by|made famous by|tribute to|tribute)\b",
+    re.IGNORECASE,
+)
+_JUNK_ART_SOFT_RE = re.compile(
+    r"\b(instrumental|lullaby|music box|8-bit|ringtone|piano cover|acoustic cover|cover version|sped up|slowed|nightcore|remix|karaoke)\b",
+    re.IGNORECASE,
+)
+
+
+def _norm_match_text(text: str) -> str:
+    raw = unicodedata.normalize("NFKD", text or "")
+    raw = "".join(ch for ch in raw if not unicodedata.combining(ch))
+    raw = re.sub(r"[^\w\s]", " ", raw.lower())
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _split_artists(artist: str) -> list:
+    if not artist:
+        return []
+    parts = re.split(r"[;,/&]|(?:\s+x\s+)|(?:\s+feat\.?\s+)|(?:\s+ft\.?\s+)|(?:\s+with\s+)", artist, flags=re.IGNORECASE)
+    out = []
+    for p in parts:
+        n = _norm_match_text(_clean_search_piece(p))
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def _artist_match_penalty(user_artists: list, cand_artist: str):
+    if not user_artists:
+        return 0.0
+    cand_full = _norm_match_text(cand_artist)
+    if not cand_full:
+        return None
+    cand_list = _split_artists(cand_artist)
+    cand_compact = cand_full.replace(" ", "")
+    u0 = user_artists[0]
+    u0_compact = u0.replace(" ", "")
+
+    exact_u0 = (u0 in cand_list) or (u0 == cand_full) or (u0_compact and any(c.replace(" ", "") == u0_compact for c in cand_list))
+    if exact_u0:
+        if len(user_artists) > 1 and all(
+            (ua in cand_list) or bool(re.search(rf"(?<!\w){re.escape(ua)}(?!\w)", cand_full))
+            for ua in user_artists[:2]
+        ):
+            return -4.0
+        return 0.0
+
+    if re.search(rf"(?<!\w){re.escape(u0)}(?!\w)", cand_full):
+        return 4.0
+    if any(len(c) >= 2 and re.search(rf"(?<!\w){re.escape(c)}(?!\w)", u0) for c in cand_list):
+        return 6.0
+    if len(u0_compact) >= 3 and (u0_compact in cand_compact or (len(cand_compact) >= 3 and cand_compact in u0_compact)):
+        return 8.0
+    for ua in user_artists[1:]:
+        if ua in cand_list or re.search(rf"(?<!\w){re.escape(ua)}(?!\w)", cand_full):
+            return 14.0
+    return None
+
+
+def _pick_best_itunes_row(rows: list, title: str, artist: str, album: str = "", target_duration: float = 0.0):
+    clean_t = _clean_search_piece(title)
+    t_norm = _norm_match_text(clean_t)
+    t_raw_norm = _norm_match_text(title)
+    if not t_norm:
+        return None, 999.0
+    t_tokens = set(t_norm.split())
+    user_artists = _split_artists(artist)
+    alb_norm = _norm_match_text(_clean_search_piece(album))
+    user_context = f"{title} {artist} {album}"
+
+    best_row = None
+    best_pen = 999.0
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if not row.get("artworkUrl100"):
+            continue
+        r_track = str(row.get("trackName") or "")
+        r_artist = str(row.get("artistName") or "")
+        r_album = str(row.get("collectionName") or "")
+        if not r_track:
+            continue
+
+        a_pen = _artist_match_penalty(user_artists, r_artist)
+        if a_pen is None:
+            continue
+
+        rt_norm = _norm_match_text(_clean_search_piece(r_track))
+        rt_raw = _norm_match_text(r_track)
+        if not rt_norm:
+            continue
+
+        if rt_norm == t_norm or rt_raw == t_raw_norm:
+            t_pen = 0.0
+        elif t_norm in rt_norm or rt_norm in t_norm:
+            t_pen = 7.0
+        else:
+            rt_tokens = set(rt_norm.split())
+            overlap = len(t_tokens & rt_tokens)
+            ratio = overlap / max(1, len(t_tokens))
+            if ratio < 0.5:
+                continue
+            t_pen = 16.0 + (1.0 - ratio) * 14.0
+
+        cand_meta = f"{r_track} {r_artist} {r_album}"
+        if _JUNK_ART_HARD_RE.search(cand_meta) and not _JUNK_ART_HARD_RE.search(user_context):
+            continue
+
+        pen = a_pen + t_pen
+        for m in _JUNK_ART_SOFT_RE.finditer(cand_meta):
+            if m.group(0).lower() not in user_context.lower():
+                pen += 42.0
+                break
+
+        ra_norm = _norm_match_text(_clean_search_piece(r_album))
+        if alb_norm and ra_norm:
+            if alb_norm == ra_norm or alb_norm in ra_norm or ra_norm in alb_norm:
+                pen -= 10.0
+        if "various artists" in r_artist.lower() or "various artists" in r_album.lower():
+            pen += 14.0
+
+        rdur = float(row.get("trackTimeMillis") or 0.0) / 1000.0
+        if target_duration > 15.0 and rdur > 0.0:
+            diff = abs(rdur - target_duration)
+            if diff <= 3.0:
+                pen -= 4.0
+            elif diff <= 7.0:
+                pen += diff * 1.5
+            else:
+                pen += 12.0 + min(30.0, diff)
+
+        if pen < best_pen:
+            best_pen = pen
+            best_row = row
+
+    return best_row, best_pen
+
+
+def _fetch_itunes_artwork(title: str, artist: str, album: str = "", target_duration: float = 0.0):
+    clean_t = _clean_search_piece(title)
+    prim_a = _primary_artist(artist)
+    user_artists = _split_artists(artist)
+    if not clean_t:
+        return b"", 0.0
+
+    queries = []
+    if len(user_artists) > 1:
+        queries.append({"term": f"{' '.join(user_artists[:2])} {clean_t}"[:96], "media": "music", "entity": "song", "limit": 15})
+    if prim_a:
+        queries.append({"term": f"{prim_a} {clean_t}"[:96], "media": "music", "entity": "song", "limit": 15})
+        queries.append({"term": prim_a[:96], "media": "music", "entity": "song", "attribute": "artistTerm", "limit": 25})
+        queries.append({"term": clean_t[:96], "media": "music", "entity": "song", "attribute": "songTerm", "limit": 20})
+    else:
+        queries.append({"term": clean_t[:96], "media": "music", "entity": "song", "limit": 15})
+
+    seen_q = set()
+    best_row = None
+    best_pen = 999.0
+
+    for params in queries:
+        sig = tuple(sorted(params.items()))
+        if sig in seen_q:
+            continue
+        seen_q.add(sig)
+        it_url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(params)
+        it_raw = _safe_https_get(it_url, ALLOWED_ART_HOSTS, MAX_JSON_BYTES)
+        if not it_raw:
+            continue
+        try:
+            parsed = json.loads(it_raw.decode("utf-8", errors="replace"))
+            results = parsed.get("results") or []
+        except Exception:
+            continue
+        row, pen = _pick_best_itunes_row(results, title, artist, album=album, target_duration=target_duration)
+        if row is not None and pen < best_pen:
+            best_row = row
+            best_pen = pen
+            if best_pen <= 6.0:
+                break
+
+    if best_row is None:
+        return b"", 0.0
+    art_url = (best_row.get("artworkUrl100") or "").replace("100x100bb", "256x256bb")
+    art_bytes = _safe_https_get(art_url, ALLOWED_ART_HOSTS, MAX_ART_BYTES) if art_url else b""
+    dur = float(best_row.get("trackTimeMillis") or 0.0) / 1000.0
+    return art_bytes, dur
 
 
 class SmtcController:
@@ -441,9 +756,14 @@ class SmtcController:
                 self._do_refresh_cycle(self._latest_peak)
             except Exception:
                 pass
-            if self._wake_evt.wait(0.85):
+            wait_s = 0.85
+            with self._lock:
+                sel = self._cached_selected
+                if sel is not None and sel.is_playing and _is_foobar_info(sel) and sel.can_seek:
+                    wait_s = 0.22
+            if self._wake_evt.wait(wait_s):
                 if not self._stop_evt.is_set():
-                    time.sleep(0.04)
+                    time.sleep(0.03)
 
     async def _read_thumbnail_bytes(self, thumb_ref, cache_key: str) -> bytes:
         if cache_key in self._thumb_cache:
@@ -467,7 +787,7 @@ class SmtcController:
         except Exception:
             return b""
 
-    def _ensure_online_enrichment(self, title: str, artist: str, need_art: bool, duration_sec: float = 0.0):
+    def _ensure_online_enrichment(self, title: str, artist: str, need_art: bool, duration_sec: float = 0.0, album: str = ""):
         if not self._settings.get("online_media_enrichment", True):
             return None
         clean_t = _clean_search_piece(title)
@@ -475,7 +795,8 @@ class SmtcController:
         if not clean_t or len(clean_t) < 2:
             return None
         dur_bucket = int(round(duration_sec / 3.0)) if duration_sec > 15.0 else 0
-        key = f"{prim_a.lower()}|{clean_t.lower()}|{dur_bucket}"
+        alb_key = _clean_search_piece(album).lower()
+        key = f"{(artist or '').strip().lower()}|{clean_t.lower()}|{alb_key}|{dur_bucket}"
         with self._lock:
             if key in self._enrichment_cache:
                 return self._enrichment_cache[key]
@@ -491,18 +812,10 @@ class SmtcController:
             try:
                 synced, plain, duration = _fetch_lrclib_entry(title, artist, target_duration=duration_sec)
                 if need_art:
-                    q = f"{prim_a} {clean_t}".strip() if prim_a else clean_t
-                    it_url = "https://itunes.apple.com/search?" + urllib.parse.urlencode({"term": q[:96], "entity": "song", "limit": 1})
-                    it_raw = _safe_https_get(it_url, ALLOWED_ART_HOSTS, MAX_JSON_BYTES)
-                    if it_raw:
-                        parsed = json.loads(it_raw.decode("utf-8", errors="replace"))
-                        results = parsed.get("results") or []
-                        if results:
-                            art_url = (results[0].get("artworkUrl100") or "").replace("100x100bb", "256x256bb")
-                            if art_url:
-                                art_bytes = _safe_https_get(art_url, ALLOWED_ART_HOSTS, MAX_ART_BYTES)
-                            if duration <= 0.0 and results[0].get("trackTimeMillis"):
-                                duration = float(results[0]["trackTimeMillis"]) / 1000.0
+                    eff_dur = duration_sec if duration_sec > 15.0 else duration
+                    art_bytes, it_dur = _fetch_itunes_artwork(title, artist, album=album, target_duration=eff_dur)
+                    if duration <= 0.0 and it_dur > 0.0:
+                        duration = it_dur
             except Exception:
                 pass
             finally:
@@ -516,6 +829,7 @@ class SmtcController:
                         "duration": duration,
                     }
                     self._enrichment_inflight.discard(key)
+                self._wake_evt.set()
 
         threading.Thread(target=_worker, daemon=True).start()
         return None
@@ -535,10 +849,11 @@ class SmtcController:
                 props = await s.try_get_media_properties_async()
                 title = (props.title or "").strip() if props else ""
                 artist = (props.artist or "").strip() if props else ""
+                album = (getattr(props, "album_title", "") or "").strip() if props else ""
                 if not title and not is_playing:
                     continue
 
-                cache_key = f"{app_id}|{title}"
+                cache_key = f"{app_id}|{artist}|{title}"
                 thumb = await self._read_thumbnail_bytes(props.thumbnail if props else None, cache_key)
 
                 start_sec = 0.0
@@ -579,6 +894,7 @@ class SmtcController:
                         app_name=_clean_app_name(app_id),
                         title=title or _clean_app_name(app_id),
                         artist=artist,
+                        album=album,
                         is_playing=is_playing,
                         source="smtc",
                         hwnd=0,
@@ -605,10 +921,12 @@ class SmtcController:
         pref_name = (self._settings.get("music_player_name") or "").strip()
         proc_key = os.path.splitext(os.path.basename(pref_path))[0].lower() if pref_path else pref_name.lower()
 
+        probed_keys = set()
         if proc_key and proc_key not in smtc_low:
             hwnd, win_title = find_app_window(pref_path, pref_name)
             sess_match = next((s for s in audio_sessions if s["key"] == proc_key), None)
             if hwnd or sess_match:
+                probed_keys.add(proc_key)
                 any_smtc_playing = any(info.is_playing for _s, info in smtc_pairs)
                 display_name = pref_name or proc_key.capitalize()
                 title, artist = _parse_window_track_title(win_title, display_name)
@@ -618,7 +936,7 @@ class SmtcController:
                     is_playing = (audio_peak >= 0.0025 and not any_smtc_playing and title != display_name)
 
                 now = time.monotonic()
-                track_key = f"{artist}|{title}"
+                track_key = f"{proc_key}|{artist}|{title}"
                 if track_key != self._win32_track_key:
                     self._win32_track_key = track_key
                     self._win32_elapsed = 0.0
@@ -646,6 +964,91 @@ class SmtcController:
                         can_seek=False,
                     ),
                 ))
+
+        # 1b. Other running desktop audio players (e.g. foobar2000, AIMP, VLC) not already in SMTC
+        for sess in audio_sessions:
+            key = (sess.get("key") or "").lower()
+            if not key or key in probed_keys or key in smtc_low or not _is_desktop_player_id(key):
+                continue
+            hwnd, win_title = find_app_window(sess.get("exe_path", ""), sess.get("name", ""))
+            if not win_title and not sess.get("active"):
+                continue
+            probed_keys.add(key)
+            display_name = _clean_app_name(key)
+            title, artist = _parse_window_track_title(win_title, display_name)
+            is_playing = bool(sess.get("active"))
+            now = time.monotonic()
+            track_key = f"{key}|{artist}|{title}"
+            if track_key != self._win32_track_key:
+                self._win32_track_key = track_key
+                self._win32_elapsed = 0.0
+                self._win32_last_ts = now
+            else:
+                if is_playing and self._win32_last_ts > 0:
+                    self._win32_elapsed += max(0.0, now - self._win32_last_ts)
+                self._win32_last_ts = now
+            thumb = _read_musicbee_local_art() if "musicbee" in key else b""
+            extras.append((
+                None,
+                MediaSessionInfo(
+                    app_id=f"win32:{key}",
+                    app_name=display_name,
+                    title=title,
+                    artist=artist,
+                    is_playing=is_playing,
+                    source="win32",
+                    hwnd=hwnd or 0,
+                    thumbnail_bytes=thumb,
+                    position_sec=self._win32_elapsed,
+                    duration_sec=0.0,
+                    captured_monotonic=now,
+                    can_seek=False,
+                ),
+            ))
+
+        # 1c. Open desktop audio player windows (covers WASAPI Exclusive / ASIO players like foobar2000)
+        for win in list_open_taskbar_windows(os.getpid()):
+            key = (win.get("proc_name") or "").lower()
+            if not key or key in probed_keys or key in smtc_low or not _is_desktop_player_id(key):
+                continue
+            win_title = (win.get("title") or "").strip()
+            if not win_title:
+                continue
+            display_name = _clean_app_name(key)
+            title, artist = _parse_window_track_title(win_title, display_name)
+            if not title or title.lower() == display_name.lower():
+                continue
+            probed_keys.add(key)
+            paused_hint = bool(re.search(r"\[(paused|stopped)\]", win_title, flags=re.IGNORECASE))
+            is_playing = not paused_hint
+            now = time.monotonic()
+            track_key = f"{key}|{artist}|{title}"
+            if track_key != self._win32_track_key:
+                self._win32_track_key = track_key
+                self._win32_elapsed = 0.0
+                self._win32_last_ts = now
+            else:
+                if is_playing and self._win32_last_ts > 0:
+                    self._win32_elapsed += max(0.0, now - self._win32_last_ts)
+                self._win32_last_ts = now
+            thumb = _read_musicbee_local_art() if "musicbee" in key else b""
+            extras.append((
+                None,
+                MediaSessionInfo(
+                    app_id=f"win32:{key}",
+                    app_name=display_name,
+                    title=title,
+                    artist=artist,
+                    is_playing=is_playing,
+                    source="win32",
+                    hwnd=int(win.get("hwnd") or 0),
+                    thumbnail_bytes=thumb,
+                    position_sec=self._win32_elapsed,
+                    duration_sec=0.0,
+                    captured_monotonic=now,
+                    can_seek=False,
+                ),
+            ))
 
         # 2. Fallback for lesser-known / obscure web music sites playing audio in browsers without SMTC metadata
         if self._settings.get("detect_web_media", True):
@@ -691,6 +1094,50 @@ class SmtcController:
         pref_key = os.path.splitext(os.path.basename(pref_path))[0].lower() if pref_path else (self._settings.get("music_player_name") or "").strip().lower()
 
         all_pairs = list(smtc_pairs) + extra_pairs
+
+        fb_bridge = None
+        fb_lyrics = None
+        for _s, info in all_pairs:
+            if not _is_foobar_info(info):
+                continue
+            if fb_bridge is None:
+                fb_bridge = _read_foobar_bridge_state() or False
+            if not fb_bridge or not fb_bridge.get("active"):
+                continue
+            bdur = float(fb_bridge.get("dur") or 0.0)
+            bpos = float(fb_bridge.get("pos") or 0.0)
+            bplay = bool(fb_bridge.get("playing"))
+            bts = float(fb_bridge.get("ts") or 0.0)
+            if bplay and bts > 0.0:
+                delta = time.time() - (bts / 1000.0)
+                if 0.0 < delta < 6.5:
+                    bpos += delta
+            if bdur > 0.0:
+                info.duration_sec = bdur
+                info.position_sec = max(0.0, min(bdur, bpos))
+                info.captured_monotonic = time.monotonic()
+                info.can_seek = True
+            info.lyric_offset_sec = float(fb_bridge.get("ly_offset_ms") or 0.0) / 1000.0
+            if info.source == "win32":
+                info.is_playing = bplay
+                if fb_bridge.get("title"):
+                    info.title = str(fb_bridge["title"])
+                if fb_bridge.get("artist"):
+                    info.artist = str(fb_bridge["artist"])
+            if fb_bridge.get("album") and not info.album:
+                info.album = str(fb_bridge["album"])
+            if fb_lyrics is None:
+                fb_lyrics = _read_foobar_bridge_lyrics() or False
+            if fb_lyrics:
+                bpath = str(fb_bridge.get("path") or "")
+                btitle = str(fb_bridge.get("title") or "").strip().lower()
+                lpath = fb_lyrics.get("path") or ""
+                ltitle = (fb_lyrics.get("title") or "").strip().lower()
+                if (bpath and lpath and bpath == lpath) or (btitle and ltitle and btitle == ltitle):
+                    if fb_lyrics.get("synced"):
+                        info.synced_lyrics = fb_lyrics["synced"]
+                    elif fb_lyrics.get("plain") and not info.plain_lyrics:
+                        info.plain_lyrics = fb_lyrics["plain"]
 
         now_mono = time.monotonic()
         with self._lock:
@@ -775,20 +1222,40 @@ class SmtcController:
                 selected.artist,
                 need_art=(not selected.thumbnail_bytes),
                 duration_sec=selected.duration_sec,
+                album=selected.album,
             )
             if enriched:
                 if not selected.thumbnail_bytes and enriched["art"]:
                     selected.thumbnail_bytes = enriched["art"]
-                if enriched["synced"]:
+                if not selected.synced_lyrics and enriched["synced"]:
                     selected.synced_lyrics = enriched["synced"]
-                if enriched["plain"]:
+                if not selected.plain_lyrics and enriched["plain"]:
                     selected.plain_lyrics = enriched["plain"]
                 if selected.duration_sec <= 0.0 and enriched["duration"] > 0.0:
                     selected.duration_sec = enriched["duration"]
                     selected.position_sec = min(selected.position_sec, selected.duration_sec)
 
+        pos_jumped = False
+        if (
+            selected is not None
+            and prev_selected is not None
+            and selected.app_id == prev_selected.app_id
+            and selected.title == prev_selected.title
+            and abs(selected.live_position() - prev_selected.live_position()) > 0.25
+        ):
+            pos_jumped = True
+
         sig = (
-            (selected.app_id, selected.is_playing, selected.title, selected.artist, len(selected.synced_lyrics))
+            (
+                selected.app_id,
+                selected.is_playing,
+                selected.title,
+                selected.artist,
+                len(selected.thumbnail_bytes),
+                len(selected.synced_lyrics),
+                selected.can_seek,
+                round(selected.lyric_offset_sec, 3),
+            )
             if selected is not None
             else None,
             len(infos),
@@ -797,7 +1264,7 @@ class SmtcController:
         with self._lock:
             self._cached_infos = infos
             self._cached_selected = selected
-            if sig != self._last_pushed_sig:
+            if sig != self._last_pushed_sig or pos_jumped:
                 self._last_pushed_sig = sig
                 changed = True
         if changed:
@@ -931,6 +1398,23 @@ class SmtcController:
             ok = send_global_media_key(VK_MEDIA_PREV_TRACK)
         return ok
 
+    def set_win32_position(self, seconds: float) -> bool:
+        _session, info = self._get_target_pair()
+        if info is None or info.source != "win32":
+            return False
+        sec = max(0.0, float(seconds))
+        if info.duration_sec > 0:
+            sec = min(info.duration_sec, sec)
+        now = time.monotonic()
+        with self._lock:
+            self._win32_elapsed = sec
+            self._win32_last_ts = now
+            info.position_sec = sec
+            info.captured_monotonic = now
+            self._last_pushed_sig = None
+        self._notify_change_cb()
+        return True
+
     def seek_to(self, seconds: float) -> bool:
         session, info = self._get_target_pair()
         if info is None or not info.can_seek:
@@ -938,6 +1422,17 @@ class SmtcController:
         sec = max(0.0, float(seconds))
         if info.duration_sec > 0:
             sec = min(info.duration_sec, sec)
+        if _is_foobar_info(info) and _read_foobar_bridge_state() is not None:
+            ok = _send_foobar_bridge_seek(sec)
+            if ok:
+                now = time.monotonic()
+                with self._lock:
+                    info.position_sec = sec
+                    info.captured_monotonic = now
+                    self._last_pushed_sig = None
+                self._notify_change_cb()
+                threading.Timer(0.18, self._wake_evt.set).start()
+            return ok
         if info.source == "smtc" and session is not None:
             ticks = int((info.start_sec + sec) * 10_000_000)
             info.position_sec = sec

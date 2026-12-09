@@ -7,6 +7,7 @@ from win32_native import (
     FILETIME,
     GpuUsageMonitor,
     MEMORYSTATUSEX,
+    TemperatureMonitor,
     get_active_window_info,
     get_system_drive_usage,
     kernel32,
@@ -23,7 +24,9 @@ kernel32.GlobalMemoryStatusEx.restype = ctypes.c_bool
 @dataclass
 class SystemSnapshot:
     cpu_percent: float = 0.0
+    cpu_temp_c: float = None
     gpu_percent: float = 0.0
+    gpu_temp_c: float = None
     gpu_detail: str = "GPU: 0%"
     ram_percent: float = 0.0
     ram_used_gb: float = 0.0
@@ -46,6 +49,7 @@ class SystemMonitor:
         self._prev_user = 0
         self._primed = False
         self._gpu = GpuUsageMonitor()
+        self._temps = TemperatureMonitor()
         self._prev_rx = read_total_rx_bytes()
         self._prev_rx_ts = time.monotonic()
         self._read_cpu()
@@ -72,6 +76,7 @@ class SystemMonitor:
         snap = SystemSnapshot()
         snap.cpu_percent = self._read_cpu()
         snap.gpu_percent, snap.gpu_detail = self._gpu.read_percent()
+        snap.cpu_temp_c, snap.gpu_temp_c = self._temps.read_temps()
 
         mem = MEMORYSTATUSEX()
         mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
@@ -97,3 +102,4 @@ class SystemMonitor:
 
     def close(self):
         self._gpu.close()
+        self._temps.close()

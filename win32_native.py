@@ -5,9 +5,13 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+import winreg
 
 from settings_store import ICON_CACHE_DIR
 
@@ -27,6 +31,7 @@ GWL_EXSTYLE = -20
 WS_CAPTION = 0x00C00000
 WS_THICKFRAME = 0x00040000
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
 WS_EX_NOACTIVATE = 0x08000000
 GA_ROOTOWNER = 3
 
@@ -255,6 +260,8 @@ dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
 
 shell32.SHCreateItemFromParsingName.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
 shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
+shell32.ShellExecuteW.restype = wintypes.HINSTANCE
 try:
     shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
     shell32.SHQueryUserNotificationState.restype = ctypes.c_long
@@ -613,6 +620,198 @@ class GpuUsageMonitor:
             self._ready = False
 
 
+class TemperatureMonitor:
+    PDH_FMT_DOUBLE = 0x00000200
+    PDH_MORE_DATA = 0x800007D2
+
+    def __init__(self):
+        self._nvml = None
+        self._nvml_handles = []
+        self._pdh_query = ctypes.c_void_p()
+        self._pdh_counter = ctypes.c_void_p()
+        self._pdh_ready = False
+        self._wmi_cpu_c = None
+        self._wmi_gpu_c = None
+        self._wmi_mode = None
+        self._wmi_inflight = False
+        self._wmi_last_ts = 0.0
+        self._last_read_ts = 0.0
+        self._cached = (None, None)
+        self._lock = threading.Lock()
+
+        for dll_name in ("nvml.dll", r"C:\Windows\System32\nvml.dll"):
+            try:
+                nv = ctypes.WinDLL(dll_name)
+                if nv.nvmlInit_v2() == 0:
+                    cnt = ctypes.c_uint(0)
+                    if nv.nvmlDeviceGetCount_v2(ctypes.byref(cnt)) == 0 and cnt.value > 0:
+                        for i in range(min(4, int(cnt.value))):
+                            h = ctypes.c_void_p()
+                            if nv.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) == 0 and h.value:
+                                self._nvml_handles.append(h)
+                    if self._nvml_handles:
+                        self._nvml = nv
+                        break
+                    nv.nvmlShutdown()
+            except Exception:
+                continue
+
+        try:
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(self._pdh_query)) == 0:
+                if pdh.PdhAddCounterW(self._pdh_query, r"\Thermal Zone Information(*)\Temperature", 0, ctypes.byref(self._pdh_counter)) == 0:
+                    pdh.PdhCollectQueryData(self._pdh_query)
+                    self._pdh_ready = True
+        except Exception:
+            self._pdh_ready = False
+
+    def _read_nvml_gpu_c(self):
+        if self._nvml is None or not self._nvml_handles:
+            return None
+        temps = []
+        for h in self._nvml_handles:
+            try:
+                t = ctypes.c_uint(0)
+                if self._nvml.nvmlDeviceGetTemperature(h, 0, ctypes.byref(t)) == 0:
+                    val = float(t.value)
+                    if 10.0 <= val <= 125.0:
+                        temps.append(val)
+            except Exception:
+                continue
+        return max(temps) if temps else None
+
+    def _read_pdh_cpu_c(self):
+        if not self._pdh_ready:
+            return None
+        try:
+            if pdh.PdhCollectQueryData(self._pdh_query) != 0:
+                return None
+            buf_size = wintypes.DWORD(0)
+            item_count = wintypes.DWORD(0)
+            res = pdh.PdhGetFormattedCounterArrayW(
+                self._pdh_counter, self.PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), None
+            )
+            if (res & 0xFFFFFFFF) != self.PDH_MORE_DATA or buf_size.value == 0 or item_count.value == 0:
+                return None
+            raw_buf = ctypes.create_string_buffer(buf_size.value)
+            res = pdh.PdhGetFormattedCounterArrayW(
+                self._pdh_counter, self.PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), raw_buf
+            )
+            if res != 0:
+                return None
+            arr_type = PDH_FMT_COUNTERVALUE_ITEM_W * item_count.value
+            items = ctypes.cast(raw_buf, ctypes.POINTER(arr_type)).contents
+            vals = []
+            for i in range(item_count.value):
+                item = items[i]
+                if item.FmtValue.CStatus != 0:
+                    continue
+                v = float(item.FmtValue.doubleValue)
+                c = (v - 273.15) if v > 200.0 else v
+                if 15.0 <= c <= 115.0:
+                    vals.append(c)
+            return max(vals) if vals else None
+        except Exception:
+            return None
+
+    def _trigger_wmi_probe_async(self):
+        now = time.monotonic()
+        with self._lock:
+            if self._wmi_mode == "none" or self._wmi_inflight:
+                return
+            if self._wmi_last_ts > 0.0 and (now - self._wmi_last_ts) < 4.5:
+                return
+            self._wmi_inflight = True
+            self._wmi_last_ts = now
+
+        def _worker():
+            cpu_c = None
+            gpu_c = None
+            mode = self._wmi_mode
+            ps = (
+                "$res = @{cpu=$null; gpu=$null; mode='none'}; "
+                "foreach ($ns in @('root/LibreHardwareMonitor','root/OpenHardwareMonitor')) { "
+                "  try { "
+                "    $s = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Value -gt 15 -and $_.Value -lt 120 }; "
+                "    if ($s) { "
+                "      $c = $s | Where-Object { $_.Name -match 'Package|Tctl|Tdie|CPU Core|Core Max|Average' } | Select-Object -First 1; "
+                "      if (-not $c) { $c = $s | Where-Object { $_.Identifier -match 'cpu' } | Select-Object -First 1 }; "
+                "      $g = $s | Where-Object { $_.Identifier -match 'gpu' -and $_.Name -match 'Core|GPU' } | Select-Object -First 1; "
+                "      if ($c) { $res.cpu = [math]::Round([double]$c.Value, 1); $res.mode = $ns }; "
+                "      if ($g) { $res.gpu = [math]::Round([double]$g.Value, 1); $res.mode = $ns }; "
+                "      break "
+                "    } "
+                "  } catch {} "
+                "}; "
+                "if ($res.cpu -eq $null) { "
+                "  try { "
+                "    $ac = Get-CimInstance -Namespace root/WMI -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | ForEach-Object { [math]::Round(($_.CurrentTemperature / 10.0) - 273.15, 1) } | Where-Object { $_ -ge 15 -and $_ -le 115 }; "
+                "    if ($ac) { $res.cpu = ($ac | Measure-Object -Maximum).Maximum; if ($res.mode -eq 'none') { $res.mode = 'acpi' } } "
+                "  } catch {} "
+                "}; "
+                "$res | ConvertTo-Json -Compress"
+            )
+            try:
+                out = subprocess.check_output(
+                    ["powershell.exe", "-NoProfile", "-Command", ps],
+                    creationflags=CREATE_NO_WINDOW,
+                    timeout=5,
+                ).decode("utf-8", errors="replace").strip()
+                if out:
+                    data = json.loads(out)
+                    if isinstance(data, dict):
+                        if isinstance(data.get("cpu"), (int, float)) and 15.0 <= float(data["cpu"]) <= 115.0:
+                            cpu_c = float(data["cpu"])
+                        if isinstance(data.get("gpu"), (int, float)) and 10.0 <= float(data["gpu"]) <= 125.0:
+                            gpu_c = float(data["gpu"])
+                        mode = str(data.get("mode") or "none")
+            except Exception:
+                mode = "none"
+            finally:
+                with self._lock:
+                    self._wmi_cpu_c = cpu_c
+                    self._wmi_gpu_c = gpu_c
+                    self._wmi_mode = mode if (cpu_c is not None or gpu_c is not None) else "none"
+                    self._wmi_inflight = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def read_temps(self):
+        now = time.monotonic()
+        if self._last_read_ts > 0.0 and (now - self._last_read_ts) < 2.0:
+            return self._cached
+        self._last_read_ts = now
+
+        gpu_c = self._read_nvml_gpu_c()
+        cpu_c = self._read_pdh_cpu_c()
+
+        if cpu_c is None or gpu_c is None:
+            self._trigger_wmi_probe_async()
+            with self._lock:
+                if cpu_c is None:
+                    cpu_c = self._wmi_cpu_c
+                if gpu_c is None:
+                    gpu_c = self._wmi_gpu_c
+
+        self._cached = (cpu_c, gpu_c)
+        return self._cached
+
+    def close(self):
+        if self._nvml is not None:
+            try:
+                self._nvml.nvmlShutdown()
+            except Exception:
+                pass
+            self._nvml = None
+            self._nvml_handles = []
+        if self._pdh_query and self._pdh_query.value:
+            try:
+                pdh.PdhCloseQuery(self._pdh_query)
+            except Exception:
+                pass
+            self._pdh_query = ctypes.c_void_p()
+            self._pdh_ready = False
+
+
 def resolve_lnk_target(lnk_path: str) -> str:
     if not lnk_path or not os.path.isfile(lnk_path):
         return ""
@@ -647,6 +846,176 @@ def resolve_lnk_target(lnk_path: str) -> str:
     return ""
 
 
+_NON_APP_NAME_RE = re.compile(
+    r"(?:^uninstall\b|\buninstall\b|^remove\s|\breadme\b|\bhelp\b|\bmanual\b|\bdocumentation\b|\bwebsite\b|\bon the web\b|\blicense\b)",
+    re.IGNORECASE,
+)
+_UNINSTALLER_EXE_RE = re.compile(r"^(?:unins\d*|uninstall|uninst|setup|updater|update|crashreporter|helper)\.exe$", re.IGNORECASE)
+
+
+def _is_non_app_entry(name: str, exe_path: str = "") -> bool:
+    nm = (name or "").strip()
+    if not nm or _NON_APP_NAME_RE.search(nm):
+        return True
+    if exe_path:
+        base = os.path.basename(exe_path)
+        if _UNINSTALLER_EXE_RE.match(base):
+            return True
+    return False
+
+
+def _resolve_known_folder_appid(appid: str) -> str:
+    raw = (appid or "").strip()
+    if not raw:
+        return ""
+    known = {
+        "{6D809377-6AF0-444B-8957-A3773F02200E}": os.environ.get("ProgramFiles", r"C:\Program Files"),
+        "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}": os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        "{905E63B6-C1BF-494E-B29C-65B732D3D21A}": os.environ.get("ProgramFiles", r"C:\Program Files"),
+        "{F38BF404-1D43-42F2-9305-67DE0B28FC23}": os.environ.get("SystemRoot", r"C:\Windows"),
+        "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}": os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),
+        "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}": os.environ.get("LOCALAPPDATA", ""),
+        "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}": os.environ.get("APPDATA", ""),
+    }
+    upper = raw.upper()
+    for guid, base in known.items():
+        if upper.startswith(guid) and base:
+            rel = raw[len(guid):].lstrip("\\/")
+            return os.path.join(base, rel)
+    if len(raw) >= 3 and raw[1:3] in (":\\", ":/"):
+        return raw
+    return ""
+
+
+def _extract_exe_from_reg_val(val: str) -> str:
+    s = os.path.expandvars((val or "").strip())
+    if not s:
+        return ""
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        if end > 1:
+            s = s[1:end]
+    elif "," in s:
+        s = s.split(",", 1)[0].strip()
+    m = re.search(r"([A-Za-z]:\\[^\"*?<>|]+\.exe)", s, flags=re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def _scan_registry_installed_apps():
+    from security_policy import is_safe_local_executable
+
+    found = []
+    seen = set()
+
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for sub in (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ):
+            try:
+                root_key = winreg.OpenKey(hive, sub)
+            except OSError:
+                continue
+            try:
+                idx = 0
+                while True:
+                    try:
+                        sk_name = winreg.EnumKey(root_key, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        sk = winreg.OpenKey(root_key, sk_name)
+                    except OSError:
+                        continue
+                    try:
+                        try:
+                            if int(winreg.QueryValueEx(sk, "SystemComponent")[0]) == 1:
+                                continue
+                        except (OSError, ValueError, TypeError):
+                            pass
+                        try:
+                            name = str(winreg.QueryValueEx(sk, "DisplayName")[0] or "").strip()
+                        except OSError:
+                            continue
+                        if not name or _is_non_app_entry(name):
+                            continue
+                        exe_cand = ""
+                        try:
+                            di = str(winreg.QueryValueEx(sk, "DisplayIcon")[0] or "")
+                            exe_cand = _extract_exe_from_reg_val(di)
+                        except OSError:
+                            pass
+                        if not exe_cand or not os.path.isfile(exe_cand):
+                            try:
+                                inst = os.path.expandvars(str(winreg.QueryValueEx(sk, "InstallLocation")[0] or "").strip().strip('"'))
+                                if inst and os.path.isdir(inst):
+                                    exes = [
+                                        os.path.join(inst, fn)
+                                        for fn in os.listdir(inst)
+                                        if fn.lower().endswith(".exe") and not _UNINSTALLER_EXE_RE.match(fn)
+                                    ]
+                                    if len(exes) == 1:
+                                        exe_cand = exes[0]
+                                    elif exes:
+                                        toks = [t for t in re.split(r"[^a-z0-9]+", name.lower()) if len(t) >= 3]
+                                        best = next((p for p in exes if any(t in os.path.basename(p).lower() for t in toks)), "")
+                                        exe_cand = best or exes[0]
+                            except OSError:
+                                pass
+                        ok, safe_exe = is_safe_local_executable(exe_cand)
+                        if not ok or _is_non_app_entry(name, safe_exe):
+                            continue
+                        k_exe = os.path.normcase(safe_exe)
+                        if k_exe in seen:
+                            continue
+                        seen.add(k_exe)
+                        found.append({"name": name[:48], "path": safe_exe})
+                    finally:
+                        winreg.CloseKey(sk)
+            finally:
+                winreg.CloseKey(root_key)
+
+        try:
+            ap_root = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths")
+        except OSError:
+            continue
+        try:
+            idx = 0
+            while True:
+                try:
+                    ek = winreg.EnumKey(ap_root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not ek.lower().endswith(".exe"):
+                    continue
+                try:
+                    sk = winreg.OpenKey(ap_root, ek)
+                    try:
+                        val = str(winreg.QueryValueEx(sk, "")[0] or "")
+                    finally:
+                        winreg.CloseKey(sk)
+                except OSError:
+                    continue
+                exe_cand = _extract_exe_from_reg_val(val)
+                ok, safe_exe = is_safe_local_executable(exe_cand)
+                if not ok:
+                    continue
+                stem = os.path.splitext(os.path.basename(safe_exe))[0]
+                if _is_non_app_entry(stem, safe_exe):
+                    continue
+                k_exe = os.path.normcase(safe_exe)
+                if k_exe in seen:
+                    continue
+                seen.add(k_exe)
+                found.append({"name": stem[:48], "path": safe_exe})
+        finally:
+            winreg.CloseKey(ap_root)
+
+    return found
+
+
 def scan_installed_shortcuts():
     from security_policy import is_safe_local_executable
 
@@ -654,8 +1023,8 @@ def scan_installed_shortcuts():
         os.path.join(os.environ.get("PROGRAMDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
         os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
         os.path.join(os.path.expanduser("~"), "Desktop"),
+        os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
     ]
-    skip_words = ("uninstall", "remove ", "readme", "help", "manual", "documentation", "website", "license")
     seen_paths = set()
     results = []
 
@@ -664,12 +1033,11 @@ def scan_installed_shortcuts():
             continue
         for lnk in glob.glob(os.path.join(root, "**", "*.lnk"), recursive=True):
             name = os.path.splitext(os.path.basename(lnk))[0].strip()
-            low = name.lower()
-            if not name or any(w in low for w in skip_words):
+            if _is_non_app_entry(name):
                 continue
             target = resolve_lnk_target(lnk)
             ok, safe_exe = is_safe_local_executable(target)
-            if not ok:
+            if not ok or _is_non_app_entry(name, safe_exe):
                 continue
             key = os.path.normcase(safe_exe)
             if key in seen_paths:
@@ -682,11 +1050,24 @@ def scan_installed_shortcuts():
 
 
 def scan_all_installed_apps():
-    from security_policy import is_safe_aumid
+    from security_policy import is_safe_aumid, is_safe_local_executable
 
     desktop_apps = scan_installed_shortcuts()
     seen_names = {item["name"].lower() for item in desktop_apps}
+    seen_paths = {os.path.normcase(item["path"]) for item in desktop_apps if item.get("path")}
     merged = [{"name": i["name"], "path": i["path"], "aumid": "", "type": "exe"} for i in desktop_apps]
+
+    def _add_exe(name: str, exe_path: str):
+        ok, safe_exe = is_safe_local_executable(exe_path)
+        if not ok or _is_non_app_entry(name, safe_exe):
+            return
+        k_exe = os.path.normcase(safe_exe)
+        low = name.strip().lower()
+        if k_exe in seen_paths or low in seen_names:
+            return
+        seen_paths.add(k_exe)
+        seen_names.add(low)
+        merged.append({"name": name.strip()[:48], "path": safe_exe, "aumid": "", "type": "exe"})
 
     try:
         out = subprocess.check_output(
@@ -698,7 +1079,6 @@ def scan_all_installed_apps():
             raw = json.loads(out)
             if isinstance(raw, dict):
                 raw = [raw]
-            skip_words = ("uninstall", "help", "readme", "manual", "website", "license")
             for entry in raw:
                 name = (entry.get("Name") or "").strip()
                 aumid = (entry.get("AppID") or "").strip()
@@ -707,13 +1087,27 @@ def scan_all_installed_apps():
                 low = name.lower()
                 if "!" in aumid and is_safe_aumid(aumid):
                     _UWP_NAME_TO_AUMID[low] = aumid
-                if low in seen_names or any(w in low for w in skip_words):
+                if _is_non_app_entry(name):
                     continue
                 if "!" in aumid and is_safe_aumid(aumid):
-                    seen_names.add(low)
-                    merged.append({"name": name[:48], "path": "", "aumid": aumid, "type": "uwp"})
+                    if low not in seen_names:
+                        seen_names.add(low)
+                        merged.append({"name": name[:48], "path": "", "aumid": aumid, "type": "uwp"})
+                else:
+                    win32_path = _resolve_known_folder_appid(aumid)
+                    if win32_path:
+                        _add_exe(name, win32_path)
     except Exception:
         pass
+
+    for item in _scan_registry_installed_apps():
+        _add_exe(item["name"], item["path"])
+
+    for win in list_open_taskbar_windows(os.getpid()):
+        exe = (win.get("exe_path") or "").strip()
+        pname = (win.get("proc_name") or "").strip()
+        if exe and pname and pname.lower() not in ("explorer", "applicationframehost", "python", "pythonw"):
+            _add_exe(pname, exe)
 
     merged.sort(key=lambda item: item["name"].lower())
     return merged
@@ -786,10 +1180,10 @@ def list_open_taskbar_windows(own_pid: int):
     def _cb(hwnd, _lp):
         if not user32.IsWindowVisible(hwnd):
             return True
-        if user32.GetWindow(hwnd, GW_OWNER):
-            return True
         ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         if ex_style & WS_EX_TOOLWINDOW:
+            return True
+        if user32.GetWindow(hwnd, GW_OWNER) and not (ex_style & WS_EX_APPWINDOW):
             return True
 
         cloaked = ctypes.c_int(0)
@@ -1089,6 +1483,25 @@ def find_app_window(exe_path: str, app_name: str = ""):
     return matches[0][2], matches[0][3]
 
 
+def launch_local_executable(exe_path: str, args_list=None) -> bool:
+    from security_policy import is_safe_local_executable
+
+    ok, safe_exe = is_safe_local_executable(exe_path)
+    if not ok:
+        return False
+    cmd = [safe_exe] + list(args_list or [])
+    cwd = os.path.dirname(safe_exe)
+    try:
+        subprocess.Popen(cmd, shell=False, cwd=cwd)
+        return True
+    except OSError as exc:
+        if getattr(exc, "winerror", 0) == 740:
+            params = subprocess.list2cmdline(list(args_list or [])) if args_list else None
+            rc = int(shell32.ShellExecuteW(None, "open", safe_exe, params, cwd, SW_SHOW) or 0)
+            return rc > 32
+        return False
+
+
 def focus_or_launch_app(exe_path: str, app_name: str = "") -> bool:
     from security_policy import is_safe_local_executable
 
@@ -1099,11 +1512,9 @@ def focus_or_launch_app(exe_path: str, app_name: str = "") -> bool:
 
     ok, safe_exe = is_safe_local_executable(exe_path)
     if ok:
-        try:
-            subprocess.Popen([safe_exe], shell=False, cwd=os.path.dirname(safe_exe))
+        if launch_local_executable(safe_exe):
             return True
-        except OSError:
-            return False
+        return False
 
     if hwnd:
         user32.ShowWindow(hwnd, SW_RESTORE)

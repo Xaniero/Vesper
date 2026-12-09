@@ -32,6 +32,7 @@ from win32_native import (
     extract_uwp_icon_pixmap,
     hide_from_alt_tab,
     import_custom_icon_image,
+    launch_local_executable,
     list_open_taskbar_windows,
     load_custom_icon_pixmap,
     open_web_url,
@@ -472,9 +473,9 @@ class GlassWidgetsWindow:
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self._cpu_ring, cpu_box = self._make_ring_col("CPU")
-        self._gpu_ring, gpu_box = self._make_ring_col("GPU")
-        self._ram_ring, ram_box = self._make_ring_col("RAM")
+        self._cpu_ring, cpu_box, self._cpu_lbl = self._make_ring_col("CPU")
+        self._gpu_ring, gpu_box, self._gpu_lbl = self._make_ring_col("GPU")
+        self._ram_ring, ram_box, self._ram_lbl = self._make_ring_col("RAM")
         row.addWidget(cpu_box, 1)
         row.addWidget(gpu_box, 1)
         row.addWidget(ram_box, 1)
@@ -497,7 +498,7 @@ class GlassWidgetsWindow:
         self._sys_ring_lbls.append(lbl)
         v.addWidget(ring, 1)
         v.addWidget(lbl)
-        return ring, box
+        return ring, box, lbl
 
     def _build_media_tile(self):
         tile = self._register_tile("media", "widget_media", (190, 114), (176, 106), (380, 180))
@@ -880,10 +881,7 @@ class GlassWidgetsWindow:
             if (win.get("proc_name") or "").lower() == proc_key:
                 toggle_or_focus_window(win["hwnd"])
                 return
-        try:
-            subprocess.Popen([safe_exe], shell=False, cwd=os.path.dirname(safe_exe))
-        except OSError:
-            pass
+        launch_local_executable(safe_exe)
 
     def _show_fav_item_menu(self, btn: QPushButton, pos, item: dict):
         menu = QMenu(btn)
@@ -2059,7 +2057,20 @@ class GlassWidgetsWindow:
         self._cpu_ring.set_value(snap.cpu_percent, cpu_c)
         self._gpu_ring.set_value(snap.gpu_percent, gpu_c)
         self._ram_ring.set_value(snap.ram_percent, ram_c)
+        cpu_t = getattr(snap, "cpu_temp_c", None)
+        gpu_t = getattr(snap, "gpu_temp_c", None)
+        self._cpu_lbl.setText(f"CPU · {cpu_t:.0f}°C" if cpu_t is not None else "CPU")
+        self._gpu_lbl.setText(f"GPU · {gpu_t:.0f}°C" if gpu_t is not None else "GPU")
+        sys_ts = theme.role_t("widget:system", "text_secondary")
+        sc_sys = self._tile_scale("system")
+        for lbl_w, temp_v in ((self._cpu_lbl, cpu_t), (self._gpu_lbl, gpu_t)):
+            t_col = theme.t("danger") if (temp_v is not None and temp_v >= 85.0) else (theme.t("warn") if (temp_v is not None and temp_v >= 75.0) else sys_ts)
+            lbl_w.setStyleSheet(f"border: none; background: transparent; color: {t_col}; font-family: '{theme.FONT_UI}'; font-size: {11.0 * sc_sys:.1f}px; font-weight: 700;")
         self._ram_gb_lbl.setText(f"RAM {snap.ram_used_gb:.1f}/{snap.ram_total_gb:.0f}GB  |  {snap.gpu_detail}")
+        tip_parts = [f"CPU {snap.cpu_percent:.0f}%" + (f" ({cpu_t:.0f}°C)" if cpu_t is not None else "")]
+        tip_parts.append(f"{snap.gpu_detail}" + (f" ({gpu_t:.0f}°C)" if gpu_t is not None else ""))
+        tip_parts.append(f"RAM {snap.ram_used_gb:.1f}/{snap.ram_total_gb:.0f} GB")
+        self._tiles["system"].setToolTip("  |  ".join(tip_parts))
 
         if snap.has_battery:
             b_clr = theme.t("danger") if (snap.battery_percent <= 20 and not snap.is_charging) else theme.t("ok")
@@ -2093,7 +2104,7 @@ class GlassWidgetsWindow:
                 self._media_time.setText(format_duration(cur_pos))
                 self._media_prog.setFixedWidth(2)
 
-            art_key = f"{active_media.app_id}|{active_media.title}|{len(active_media.thumbnail_bytes)}"
+            art_key = f"{active_media.app_id}|{active_media.artist}|{active_media.title}|{len(active_media.thumbnail_bytes)}"
             if art_key != self._art_cache_key:
                 self._art_cache_key = art_key
                 if active_media.thumbnail_bytes:
