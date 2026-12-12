@@ -7,7 +7,8 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    LoadCursorW, SetCursor, ShowWindow, IDC_ARROW, IDC_HAND, SW_HIDE, SW_SHOWNOACTIVATE,
+    LoadCursorW, SetCursor, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
 };
 
 use crate::config::{DockAppEntry, Rgb, Settings, SurfaceStyle, Theme};
@@ -152,11 +153,11 @@ impl FloatingDock {
         let pt = cursor_pos();
         let bar_top = self.last_y + TOP_HEADROOM;
         let bar_h = (self.last_h - TOP_HEADROOM).max(40);
-        let near_bottom = pt.y >= mon.bottom - 6 && pt.x >= mon.left && pt.x <= mon.right;
+        let near_bottom = pt.y >= mon.bottom - 12 && pt.x >= mon.left && pt.x <= mon.right;
         let inside_dock = !self.dodged
-            && pt.x >= self.last_x + SIDE_PAD
-            && pt.x <= self.last_x + self.last_w - SIDE_PAD
-            && pt.y >= bar_top - 6
+            && pt.x >= self.last_x + SIDE_PAD - 8
+            && pt.x <= self.last_x + self.last_w - SIDE_PAD + 8
+            && pt.y >= bar_top - 10
             && pt.y <= mon.bottom;
 
         let dock_rect = RECT {
@@ -170,27 +171,30 @@ impl FloatingDock {
         if want_dodge != self.dodged {
             self.dodged = want_dodge;
             self.target_dodge_y = if want_dodge { (bar_h + 18) as f32 } else { 0.0 };
+            if !want_dodge {
+                raise_topmost(self.hwnd);
+            }
             return true;
         }
         false
     }
 
     pub fn step_animation(&mut self, animate: bool) -> bool {
-        let mut dirty = false;
+        let mut need_redraw = false;
 
         let diff = self.target_dodge_y - self.dodge_y_offset;
-        if diff.abs() < 0.6 {
+        if diff.abs() < 0.8 {
             if self.dodge_y_offset != self.target_dodge_y {
                 self.dodge_y_offset = self.target_dodge_y;
-                dirty = true;
+                self.reposition_only();
             }
         } else {
             if animate {
-                self.dodge_y_offset += diff * 0.28;
+                self.dodge_y_offset += diff * 0.42;
             } else {
                 self.dodge_y_offset = self.target_dodge_y;
             }
-            dirty = true;
+            self.reposition_only();
         }
 
         let target_w = if self.mouse_in_icons { 1.0 } else { 0.0 };
@@ -198,7 +202,7 @@ impl FloatingDock {
         if w_diff.abs() < 0.015 {
             if self.hover_weight != target_w {
                 self.hover_weight = target_w;
-                dirty = true;
+                need_redraw = true;
             }
         } else {
             if animate {
@@ -206,7 +210,7 @@ impl FloatingDock {
             } else {
                 self.hover_weight = target_w;
             }
-            dirty = true;
+            need_redraw = true;
         }
 
         if let Some(mx) = self.mouse_x {
@@ -214,7 +218,7 @@ impl FloatingDock {
             if x_diff.abs() < 0.6 {
                 if self.mag_focus_x != mx {
                     self.mag_focus_x = mx;
-                    dirty = true;
+                    need_redraw = true;
                 }
             } else {
                 if animate {
@@ -222,11 +226,29 @@ impl FloatingDock {
                 } else {
                     self.mag_focus_x = mx;
                 }
-                dirty = true;
+                need_redraw = true;
             }
         }
 
-        dirty
+        need_redraw
+    }
+
+    fn reposition_only(&self) {
+        if !self.visible || self.hwnd.0.is_null() {
+            return;
+        }
+        let draw_y = self.last_y + self.dodge_y_offset.round() as i32;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                if !self.dodged { HWND_TOPMOST } else { HWND::default() },
+                self.last_x,
+                draw_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | if self.dodged { SWP_NOZORDER } else { Default::default() },
+            );
+        }
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {

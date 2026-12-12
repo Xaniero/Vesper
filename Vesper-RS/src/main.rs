@@ -47,9 +47,10 @@ use media::{MediaController, MediaSnapshot};
 use menubar::{MenuBarEvent, TopMenuBar};
 use platform::{
     acquire_single_instance, active_foreground_app_info, close_window, cursor_pos,
-    list_open_taskbar_windows, list_running_process_names, minimize_window, set_taskbar_autohide,
-    set_taskbar_hidden, to_wide, toggle_maximize_window, trim_working_set, CaptureDetector,
-    CaptureMode, HighResTimerGuard, OpenWindow, SystemMonitor, SystemSnapshot, TaskbarGuard,
+    is_foreground_fullscreen, list_open_taskbar_windows, list_running_process_names,
+    minimize_window, set_taskbar_autohide, set_taskbar_hidden, to_wide, toggle_maximize_window,
+    trim_working_set, CaptureDetector, CaptureMode, HighResTimerGuard, OpenWindow, SystemMonitor,
+    SystemSnapshot, TaskbarGuard,
 };
 use render::GfxEngine;
 use settings_ui::{ControlCenter, SettingsSideEffect, SettingsTab};
@@ -995,6 +996,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             TIMER_ANIM => {
                                 st.anim_tick = st.anim_tick.wrapping_add(1);
                                 let anim = st.settings.ui_animations;
+                                if st.anim_tick % 2 == 0 {
+                                    st.dock.update_dodge(&st.settings, st.own_pid);
+                                }
+                                if st.anim_tick % 8 == 0 && st.settings.auto_hide_fullscreen {
+                                    st.snap.fullscreen = is_foreground_fullscreen(st.own_pid);
+                                    let cap = st.capture.detect(st.own_pid);
+                                    let full_sup = (cap == CaptureMode::Full) || st.snap.fullscreen;
+                                    let top_sup = cap == CaptureMode::TopBar;
+                                    if full_sup != st.suppressed_full || top_sup != st.suppressed_topbar {
+                                        st.suppressed_full = full_sup;
+                                        st.suppressed_topbar = top_sup;
+                                        st.menubar.set_visible(st.settings.show_menubar && !full_sup && !top_sup);
+                                        st.dock.set_visible(st.settings.show_dock && !full_sup);
+                                        st.island.set_visible(st.settings.show_island && !full_sup && !top_sup);
+                                        st.widgets.sync_visibility(&st.settings, full_sup);
+                                    }
+                                }
                                 if st.dock.step_animation(anim) {
                                     st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
                                 }
@@ -1010,6 +1028,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             }
                             TIMER_FAST => {
                                 let cap = st.capture.detect(st.own_pid);
+                                if st.settings.auto_hide_fullscreen {
+                                    st.snap.fullscreen = is_foreground_fullscreen(st.own_pid);
+                                }
                                 let full_sup = (cap == CaptureMode::Full) || (st.settings.auto_hide_fullscreen && st.snap.fullscreen);
                                 let top_sup = cap == CaptureMode::TopBar;
                                 if full_sup != st.suppressed_full || top_sup != st.suppressed_topbar {
@@ -1025,12 +1046,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                     st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
                                     st.island.ensure_topmost();
                                 }
-                                let dock_dodged = st.dock.update_dodge(&st.settings, st.own_pid);
                                 st.media_snap = st.media.snapshot();
                                 let dock_media_tick = st.settings.dock_style == "modular"
                                     && st.settings.dock_show_media
                                     && st.media_snap.selected.is_some();
-                                if dock_dodged || dock_media_tick {
+                                if dock_media_tick {
                                     st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
                                 }
                                 if !st.island.is_animating() {
