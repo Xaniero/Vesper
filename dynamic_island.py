@@ -629,7 +629,7 @@ class AppleMusicLyricsView(QWidget):
         self.setMinimumHeight(110)
 
         self._tick = QTimer(self)
-        self._tick.setInterval(16)
+        self._tick.setInterval(25)
         self._tick.timeout.connect(self._on_frame)
 
         self._resume_timer = QTimer(self)
@@ -657,10 +657,22 @@ class AppleMusicLyricsView(QWidget):
         incoming_pos = max(0.0, float(pos_sec or 0.0))
         was_playing = self._is_playing
         self._source_offset_sec = float(source_offset_sec or 0.0)
-        changed_track = (track_key != self._track_key or len(synced_lines) != len(self._lines))
+        raw_len = len(synced_lines or [])
+        changed_track = (track_key != self._track_key or raw_len != getattr(self, "_raw_line_count", -1))
         if changed_track:
             self._track_key = track_key
-            self._lines = list(synced_lines or [])
+            self._raw_line_count = raw_len
+            merged = []
+            for ts, txt in (synced_lines or []):
+                t_val = float(ts)
+                s_val = str(txt or "").strip()
+                if merged and abs(t_val - merged[-1][0]) < 0.015:
+                    if s_val:
+                        prev_t, prev_s = merged[-1]
+                        merged[-1] = (prev_t, f"{prev_s}\n{s_val}" if prev_s else s_val)
+                else:
+                    merged.append((t_val, s_val))
+            self._lines = merged
             self._manual_scroll = False
             self._active_idx = -1
             self._base_pos = incoming_pos
@@ -722,20 +734,22 @@ class AppleMusicLyricsView(QWidget):
         return pos
 
     def _wrap_text(self, text: str, fm: QFontMetrics, max_w: int):
-        words = (text or "").split()
-        if not words:
+        paras = [p.strip() for p in (text or "").splitlines() if p.strip()]
+        if not paras:
             return [""]
         rows = []
-        cur = words[0]
-        for w in words[1:]:
-            cand = f"{cur} {w}"
-            if fm.horizontalAdvance(cand) <= max_w:
-                cur = cand
-            else:
-                rows.append(cur)
-                cur = w
-        rows.append(cur)
-        return rows[:3]
+        for para in paras:
+            words = para.split()
+            cur = words[0]
+            for w in words[1:]:
+                cand = f"{cur} {w}"
+                if fm.horizontalAdvance(cand) <= max_w:
+                    cur = cand
+                else:
+                    rows.append(cur)
+                    cur = w
+            rows.append(cur)
+        return rows[:4]
 
     def _compute_layout(self, width: int):
         max_w = max(80, width - 12)
@@ -781,7 +795,7 @@ class AppleMusicLyricsView(QWidget):
         pos = self._live_pos()
         idx = -1
         for i, (ts, _txt) in enumerate(self._lines):
-            if ts <= pos + 0.08:
+            if ts <= pos + 0.12:
                 idx = i
             else:
                 break
@@ -941,15 +955,13 @@ class AppleMusicLyricsView(QWidget):
 
         sweep_ratio = 1.0
         if anim_on and 0 <= self._active_idx < len(self._lines):
-            cur_ts, cur_txt = self._lines[self._active_idx]
+            cur_ts = self._lines[self._active_idx][0]
             if self._active_idx + 1 < len(self._lines):
                 nxt_ts = self._lines[self._active_idx + 1][0]
             else:
-                nxt_ts = max(cur_ts + 3.2, self._duration)
-            gap = max(0.35, nxt_ts - cur_ts)
-            vocal_est = max(0.45, len(cur_txt or "") * 0.052)
-            span = max(0.35, min(gap * 0.82, vocal_est))
-            sweep_ratio = max(0.10, min(1.0, 0.10 + 0.90 * ((pos + 0.08 - cur_ts) / span)))
+                nxt_ts = max(cur_ts + 3.8, self._duration)
+            span = max(0.35, min(5.0, (nxt_ts - cur_ts) * 0.76))
+            sweep_ratio = max(0.0, min(1.0, (pos + 0.12 - cur_ts) / span))
 
         acc = QColor(theme.t("accent"))
         self._hitboxes = []
@@ -976,37 +988,45 @@ class AppleMusicLyricsView(QWidget):
                 wrapped = ent["wrapped"]
                 line_h = ent["line_h"]
                 widths = [max(1, fm_act.horizontalAdvance(s)) for s in wrapped]
-                total_w = float(sum(widths))
-                filled_px = total_w * sweep_ratio
+                has_dual = "\n" in (ent.get("text") or "")
 
-                # 1. Base upcoming text (soft foreground)
-                p.setPen(QColor(fg[0], fg[1], fg[2], 150 if anim_on else 255))
+                p.setPen(QColor(fg[0], fg[1], fg[2], 96 if anim_on else 255))
                 for li, s in enumerate(wrapped):
                     ly = top_y + li * line_h
                     p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
 
-                # 2. Luminous swept active text (Apple Music left-to-right progress)
-                if anim_on and filled_px > 0.5:
-                    rem = filled_px
-                    for li, s in enumerate(wrapped):
-                        if rem <= 0:
-                            break
-                        sw = float(widths[li])
-                        clip_w = min(sw + 2.0, rem)
-                        ly = top_y + li * line_h
-                        p.save()
-                        p.setClipRect(QRectF(4, ly - 1, clip_w, line_h + 2))
-                        p.setPen(QColor(fg[0], fg[1], fg[2], 255))
-                        p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
-                        if rem < sw:
-                            glow = QLinearGradient(4 + clip_w - 14, 0, 4 + clip_w + 2, 0)
-                            glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
-                            glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 88))
-                            p.setPen(Qt.NoPen)
-                            p.setBrush(glow)
-                            p.drawRect(QRectF(max(4.0, 4 + clip_w - 14), ly + line_h - 3, 14, 2.2))
-                        p.restore()
-                        rem -= sw
+                if anim_on and sweep_ratio > 0.0:
+                    if has_dual:
+                        for li, s in enumerate(wrapped):
+                            sw = float(widths[li])
+                            clip_w = sw * sweep_ratio + 2.0
+                            ly = top_y + li * line_h
+                            p.save()
+                            p.setClipRect(QRectF(4, ly - 1, clip_w, line_h + 2))
+                            p.setPen(QColor(fg[0], fg[1], fg[2], 255))
+                            p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
+                            p.restore()
+                    else:
+                        rem = float(sum(widths)) * sweep_ratio
+                        for li, s in enumerate(wrapped):
+                            if rem <= 0:
+                                break
+                            sw = float(widths[li])
+                            clip_w = min(sw + 2.0, rem)
+                            ly = top_y + li * line_h
+                            p.save()
+                            p.setClipRect(QRectF(4, ly - 1, clip_w, line_h + 2))
+                            p.setPen(QColor(fg[0], fg[1], fg[2], 255))
+                            p.drawText(QRectF(4, ly, w - 8, line_h), Qt.AlignVCenter | Qt.AlignLeft, s)
+                            if rem < sw:
+                                glow = QLinearGradient(4 + clip_w - 14, 0, 4 + clip_w + 2, 0)
+                                glow.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+                                glow.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 88))
+                                p.setPen(Qt.NoPen)
+                                p.setBrush(glow)
+                                p.drawRect(QRectF(max(4.0, 4 + clip_w - 14), ly + line_h - 3, 14, 2.2))
+                            p.restore()
+                            rem -= sw
             else:
                 dist = abs(idx - self._active_idx) if self._active_idx >= 0 else 1
                 edge_fade = 1.0
@@ -2801,4 +2821,6 @@ class DynamicIslandWindow(QWidget):
         self._apply_media_info(media_sessions, active_media, peak)
 
         dot_color = theme.t("danger") if snap.cpu_percent >= 80 else (theme.t("warn") if snap.cpu_percent >= 55 else theme.t("accent"))
-        self._dot.setStyleSheet(f"background: {dot_color}; border-radius: 3px;")
+        if getattr(self, "_last_dot_color", None) != dot_color:
+            self._last_dot_color = dot_color
+            self._dot.setStyleSheet(f"background: {dot_color}; border-radius: 3px;")

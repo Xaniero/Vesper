@@ -1307,6 +1307,12 @@ class VesperSettingsDialog(QDialog):
         )
         self._add_toggle(
             col,
+            "dock_replace_win_taskbar",
+            "Timpa Penuh Taskbar Windows (Sembunyikan Total)",
+            "Menghilangkan Taskbar bawaan Windows sepenuhnya agar tidak muncul saat kursor di tepi bawah. Otomatis pulih saat Vesper keluar.",
+        )
+        self._add_toggle(
+            col,
             "dock_overlay_taskbar",
             "Timpa Posisi Taskbar di Dasar Layar",
             "Menempatkan dock Vesper tepat di area dasar monitor.",

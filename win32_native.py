@@ -1,3 +1,4 @@
+import atexit
 import ctypes
 from ctypes import wintypes
 import getpass
@@ -50,6 +51,7 @@ APPCOMMAND_MEDIA_PREVIOUSTRACK = 12
 APPCOMMAND_MEDIA_PLAY_PAUSE = 14
 APPCOMMAND_MEDIA_FAST_FORWARD = 49
 APPCOMMAND_MEDIA_REWIND = 50
+SW_HIDE = 0
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 SW_SHOW = 5
@@ -246,6 +248,8 @@ user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetWindow.restype = wintypes.HWND
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.RegisterHotKey.restype = wintypes.BOOL
 user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -1154,6 +1158,60 @@ def set_windows_taskbar_autohide(enable: bool) -> bool:
         return False
 
 
+_WIN_TASKBAR_HARD_HIDDEN = False
+
+
+def _find_all_win_taskbar_hwnds():
+    hwnds = []
+    primary = user32.FindWindowW("Shell_TrayWnd", None)
+    if primary:
+        hwnds.append(primary)
+    sec = 0
+    while True:
+        sec = user32.FindWindowExW(0, sec, "Shell_SecondaryTrayWnd", None)
+        if not sec:
+            break
+        hwnds.append(sec)
+    return hwnds
+
+
+def is_start_menu_open() -> bool:
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd or not user32.IsWindowVisible(hwnd):
+        return False
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return False
+    proc_low, _ = _get_hwnd_proc_info(pid.value)
+    return proc_low in ("startmenuexperiencehost", "searchhost", "searchapp", "shellexperiencehost")
+
+
+def set_windows_taskbar_hidden(hide: bool) -> bool:
+    global _WIN_TASKBAR_HARD_HIDDEN
+    try:
+        hwnds = _find_all_win_taskbar_hwnds()
+        if not hwnds:
+            return False
+        cmd = SW_HIDE if hide else SW_SHOW
+        for h in hwnds:
+            is_vis = bool(user32.IsWindowVisible(h))
+            if (hide and is_vis) or (not hide and not is_vis):
+                user32.ShowWindow(h, cmd)
+        _WIN_TASKBAR_HARD_HIDDEN = bool(hide)
+        return True
+    except Exception:
+        return False
+
+
+def _restore_hard_hidden_taskbar_on_exit():
+    if _WIN_TASKBAR_HARD_HIDDEN:
+        set_windows_taskbar_hidden(False)
+
+
+atexit.register(_restore_hard_hidden_taskbar_on_exit)
+
+
 def get_windows_taskbar_height() -> int:
     try:
         hwnd = user32.FindWindowW("Shell_TrayWnd", None)
@@ -1707,6 +1765,18 @@ def is_foreground_overlapping_rect(left: int, top: int, right: int, bottom: int,
 
 WS_EX_TOPMOST = 0x00000008
 _CAPTURE_TOOL_PROCS = ("snippingtool", "screensketch", "screenclippinghost", "flameshot", "lightshot", "sharex")
+_CAPTURE_PROC_CACHE = {"ts": 0.0, "has_any": False}
+
+
+def _has_capture_tool_process() -> bool:
+    now = time.monotonic()
+    if now - _CAPTURE_PROC_CACHE["ts"] < 1.2:
+        return _CAPTURE_PROC_CACHE["has_any"]
+    running = list_running_process_names()
+    found = any(p in running for p in _CAPTURE_TOOL_PROCS)
+    _CAPTURE_PROC_CACHE["ts"] = now
+    _CAPTURE_PROC_CACHE["has_any"] = found
+    return found
 
 
 def get_screen_capture_mode(own_pid: int = 0) -> str:
@@ -1714,6 +1784,9 @@ def get_screen_capture_mode(own_pid: int = 0) -> str:
         sh = user32.FindWindowW(cls, None)
         if sh and bool(user32.IsWindowVisible(sh)):
             return "full"
+
+    if not _has_capture_tool_process():
+        return ""
 
     fg_hwnd = user32.GetForegroundWindow()
     result = [""]

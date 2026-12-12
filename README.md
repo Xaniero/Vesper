@@ -4,7 +4,10 @@
 
 # Vesper
 
-**Dynamic Island, Floating Dock, dan Liquid Glass Widgets dalam satu aplikasi ringan untuk Windows 10 & 11.**
+**Dynamic Island, Floating Dock, Menu Bar, Spotlight, dan Liquid Glass Widgets dalam satu aplikasi ringan untuk Windows 10 & 11.**
+
+> **Baru — Vesper-RS v2.0 (Native Rust + Direct2D):**
+> Versi native super ringan (~1.9 MB binary tunggal, zero WebView2/Python runtime) kini tersedia di folder [`Vesper-RS/`](Vesper-RS/README.md) dengan **Modular Floating Dock** (efek gelombang hover & tooltip), **Menu Bar Atas**, **Spotlight Search + Applications Grid (`Alt+Space`)**, **Color Picker Eyedropper**, **Control Center native**, **Dynamic Island 100 FPS**, dan **8 Desktop Glass Widgets**.
 
 Vesper menggabungkan kontrol musik dan lirik sinkron, dock peluncur aplikasi melayang, monitor CPU/GPU/RAM, kalender To-Do, cuaca, dan utilitas layar cepat ke dalam satu tampilan kaca yang seragam tanpa perlu memasang beberapa aplikasi kustomisasi terpisah.
 

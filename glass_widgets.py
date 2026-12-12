@@ -2059,13 +2059,22 @@ class GlassWidgetsWindow:
         self._ram_ring.set_value(snap.ram_percent, ram_c)
         cpu_t = getattr(snap, "cpu_temp_c", None)
         gpu_t = getattr(snap, "gpu_temp_c", None)
-        self._cpu_lbl.setText(f"CPU · {cpu_t:.0f}°C" if cpu_t is not None else "CPU")
-        self._gpu_lbl.setText(f"GPU · {gpu_t:.0f}°C" if gpu_t is not None else "GPU")
+        cpu_txt = f"CPU · {cpu_t:.0f}°C" if cpu_t is not None else "CPU"
+        gpu_txt = f"GPU · {gpu_t:.0f}°C" if gpu_t is not None else "GPU"
+        if self._cpu_lbl.text() != cpu_txt:
+            self._cpu_lbl.setText(cpu_txt)
+        if self._gpu_lbl.text() != gpu_txt:
+            self._gpu_lbl.setText(gpu_txt)
         sys_ts = theme.role_t("widget:system", "text_secondary")
         sc_sys = self._tile_scale("system")
-        for lbl_w, temp_v in ((self._cpu_lbl, cpu_t), (self._gpu_lbl, gpu_t)):
+        if not hasattr(self, "_sys_lbl_style_cache"):
+            self._sys_lbl_style_cache = {}
+        for k_lbl, lbl_w, temp_v in (("cpu", self._cpu_lbl, cpu_t), ("gpu", self._gpu_lbl, gpu_t)):
             t_col = theme.t("danger") if (temp_v is not None and temp_v >= 85.0) else (theme.t("warn") if (temp_v is not None and temp_v >= 75.0) else sys_ts)
-            lbl_w.setStyleSheet(f"border: none; background: transparent; color: {t_col}; font-family: '{theme.FONT_UI}'; font-size: {11.0 * sc_sys:.1f}px; font-weight: 700;")
+            style_sig = (t_col, round(sc_sys, 2))
+            if self._sys_lbl_style_cache.get(k_lbl) != style_sig:
+                self._sys_lbl_style_cache[k_lbl] = style_sig
+                lbl_w.setStyleSheet(f"border: none; background: transparent; color: {t_col}; font-family: '{theme.FONT_UI}'; font-size: {11.0 * sc_sys:.1f}px; font-weight: 700;")
         self._ram_gb_lbl.setText(f"RAM {snap.ram_used_gb:.1f}/{snap.ram_total_gb:.0f}GB  |  {snap.gpu_detail}")
         tip_parts = [f"CPU {snap.cpu_percent:.0f}%" + (f" ({cpu_t:.0f}°C)" if cpu_t is not None else "")]
         tip_parts.append(f"{snap.gpu_detail}" + (f" ({gpu_t:.0f}°C)" if gpu_t is not None else ""))

@@ -9,3 +9,5 @@ runtime/
 *.log
 .DS_Store
 Thumbs.db
+Vesper-RS/target/
+*.old.*.exe

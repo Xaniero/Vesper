@@ -1186,7 +1186,7 @@ class FloatingDockWindow(QWidget):
         self._tools_popover = DockToolsPopover(self)
         self._clipboard.subscribe(self._refresh_clipboard_badge)
         self._dodge_timer = QTimer(self)
-        self._dodge_timer.setInterval(95)
+        self._dodge_timer.setInterval(180)
         self._dodge_timer.timeout.connect(self._update_dodge_state)
         self._dodge_timer.start()
         self.apply_theme(rebuild=False)

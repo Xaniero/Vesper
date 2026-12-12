@@ -39,6 +39,7 @@ from win32_native import (
     get_screen_capture_mode,
     get_vesper_autostart_enabled,
     get_windows_taskbar_autohide,
+    is_start_menu_open,
     list_open_taskbar_windows,
     prime_uwp_app_index,
     register_alt_space_hotkey,
@@ -46,6 +47,7 @@ from win32_native import (
     scan_all_installed_apps,
     set_vesper_autostart_enabled,
     set_windows_taskbar_autohide,
+    set_windows_taskbar_hidden,
     trim_process_working_set,
     unregister_alt_space_hotkey,
 )
@@ -65,13 +67,16 @@ class _MSG(ctypes.Structure):
 class _HotkeyEventFilter(QAbstractNativeEventFilter):
     WM_HOTKEY = 0x0312
     WM_POWERBROADCAST = 0x0218
+    WM_QUERYENDSESSION = 0x0011
+    WM_ENDSESSION = 0x0016
     POWER_EVENTS = (0x0007, 0x000A, 0x0012)
 
-    def __init__(self, hotkey_id: int, on_trigger, on_power_event=None):
+    def __init__(self, hotkey_id: int, on_trigger, on_power_event=None, on_session_end=None):
         super().__init__()
         self._id = hotkey_id
         self._cb = on_trigger
         self._on_power_event = on_power_event
+        self._on_session_end = on_session_end
 
     def nativeEventFilter(self, event_type, message):
         if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -82,6 +87,9 @@ class _HotkeyEventFilter(QAbstractNativeEventFilter):
             if msg.message == self.WM_POWERBROADCAST and msg.wParam in self.POWER_EVENTS:
                 if self._on_power_event is not None:
                     self._on_power_event(int(msg.wParam))
+            if msg.message in (self.WM_QUERYENDSESSION, self.WM_ENDSESSION):
+                if self._on_session_end is not None:
+                    self._on_session_end()
         return False, 0
 
 
@@ -127,6 +135,7 @@ class VesperShell:
         self._settings_dlg = None
         self._orig_win_tb_autohide = get_windows_taskbar_autohide()
         self._we_hid_win_tb = False
+        self._we_hid_win_tb_hard = False
         atexit.register(self._restore_win_taskbar_if_needed)
         self._app.aboutToQuit.connect(self._restore_win_taskbar_if_needed)
 
@@ -184,7 +193,12 @@ class VesperShell:
         self._power_refresh_timer.setSingleShot(True)
         self._power_refresh_timer.timeout.connect(self._on_power_refresh)
 
-        self._hotkey_filter = _HotkeyEventFilter(0x564C, self.toggle_quick_search, on_power_event=self._handle_power_event)
+        self._hotkey_filter = _HotkeyEventFilter(
+            0x564C,
+            self.toggle_quick_search,
+            on_power_event=self._handle_power_event,
+            on_session_end=self._restore_win_taskbar_if_needed,
+        )
         self._app.installNativeEventFilter(self._hotkey_filter)
         self._hotkey_hwnd = int(self._dock.winId())
         register_alt_space_hotkey(self._hotkey_hwnd, 0x564C)
@@ -206,7 +220,7 @@ class VesperShell:
         self._timer.start()
 
         self._fast_snip_timer = QTimer()
-        self._fast_snip_timer.setInterval(120)
+        self._fast_snip_timer.setInterval(240)
         self._fast_snip_timer.timeout.connect(self._check_snip_overlay)
         self._fast_snip_timer.start()
         self._smtc.set_change_callback(self._media_bridge.changed.emit)
@@ -375,6 +389,9 @@ class VesperShell:
         act_reset = QAction("Reset Posisi Widgets")
         act_reset.triggered.connect(self._widgets.reset_position)
 
+        act_restore_tb = QAction("Pulihkan Taskbar Windows")
+        act_restore_tb.triggered.connect(self.restore_windows_taskbar_manual)
+
         act_tour = QAction("Tour Pengenalan Vesper")
         act_tour.triggered.connect(self.start_onboarding_tour)
 
@@ -396,6 +413,7 @@ class VesperShell:
         menu.addAction(act_audio)
         menu.addAction(act_music)
         menu.addAction(act_reset)
+        menu.addAction(act_restore_tb)
         menu.addSeparator()
         menu.addAction(act_tour)
         menu.addAction(act_upd)
@@ -511,7 +529,10 @@ class VesperShell:
                 self._fullscreen_suppressed = False
                 self._restore_overlays()
 
-        if self._tick_count % 250 == 0:
+        if self._we_hid_win_tb_hard and not is_start_menu_open():
+            set_windows_taskbar_hidden(True)
+
+        if self._tick_count % 120 == 0:
             self._reclaim_memory()
         if self._tick_count % 3000 == 0:
             self._check_todo_deadlines(force=False)
@@ -649,15 +670,41 @@ class VesperShell:
         self.shutdown()
 
     def _sync_win_taskbar_autohide(self):
-        want_hide = bool(self._settings.get("show_dock", True)) and bool(self._settings.get("dock_auto_hide_win_taskbar", True))
-        if want_hide and not self._we_hid_win_tb:
+        show_dock = bool(self._settings.get("show_dock", True))
+        want_replace = show_dock and bool(self._settings.get("dock_replace_win_taskbar", True))
+        want_autohide = show_dock and (want_replace or bool(self._settings.get("dock_auto_hide_win_taskbar", True)))
+
+        if want_autohide and not self._we_hid_win_tb:
             if not self._orig_win_tb_autohide:
                 if set_windows_taskbar_autohide(True):
                     self._we_hid_win_tb = True
-        elif not want_hide and self._we_hid_win_tb:
-            self._restore_win_taskbar_if_needed()
+        elif not want_autohide and self._we_hid_win_tb:
+            if not self._orig_win_tb_autohide:
+                set_windows_taskbar_autohide(False)
+            self._we_hid_win_tb = False
+
+        if want_replace:
+            if not is_start_menu_open():
+                if set_windows_taskbar_hidden(True):
+                    self._we_hid_win_tb_hard = True
+        elif self._we_hid_win_tb_hard:
+            set_windows_taskbar_hidden(False)
+            self._we_hid_win_tb_hard = False
+
+    def restore_windows_taskbar_manual(self):
+        self._settings["dock_replace_win_taskbar"] = False
+        self._settings["dock_auto_hide_win_taskbar"] = False
+        save_settings(self._settings)
+        set_windows_taskbar_hidden(False)
+        self._we_hid_win_tb_hard = False
+        set_windows_taskbar_autohide(False)
+        self._we_hid_win_tb = False
+        self._notify_tray("Vesper Taskbar", "Taskbar bawaan Windows telah dipulihkan.")
 
     def _restore_win_taskbar_if_needed(self):
+        if self._we_hid_win_tb_hard:
+            set_windows_taskbar_hidden(False)
+            self._we_hid_win_tb_hard = False
         if self._we_hid_win_tb and not self._orig_win_tb_autohide:
             set_windows_taskbar_autohide(False)
             self._we_hid_win_tb = False
@@ -882,7 +929,7 @@ def main():
         except Exception:
             pass
         app = QApplication(sys.argv)
-        QPixmapCache.setCacheLimit(4096)
+        QPixmapCache.setCacheLimit(2048)
         app.setQuitOnLastWindowClosed(False)
         app.setApplicationName("Vesper")
         app.setApplicationDisplayName("Vesper")
@@ -890,6 +937,7 @@ def main():
         exit_code = app.exec()
         should_relaunch = bool(getattr(_shell, "_restart_after_exit", False))
     finally:
+        set_windows_taskbar_hidden(False)
         release_mutex(mutex)
     if should_relaunch:
         try:
