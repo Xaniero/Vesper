@@ -4,30 +4,61 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build release archive
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Vesper-RS
+
+      - name: Run Vesper-RS unit tests
+        working-directory: Vesper-RS
+        run: cargo test
+
+      - name: Build Vesper-RS release binary
+        working-directory: Vesper-RS
+        run: cargo build --release
+
+      - name: Package release assets
+        shell: pwsh
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          STAGE="Vesper-${TAG}"
-          mkdir -p "${STAGE}"
-          cp -r assets *.py *.pyw *.bat *.ico requirements.txt README.md LICENSE "${STAGE}/"
-          zip -r "Vesper-${TAG}.zip" "${STAGE}"
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.0.0" }
+          Copy-Item "Vesper-RS\target\release\vesper.exe" -Destination "vesper.exe" -Force
+
+          $stage = "Vesper-$tag"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "assets" "$stage\assets"
+          Copy-Item -Force "*.py","*.pyw","*.bat","*.ico","requirements.txt","README.md","LICENSE" "$stage\"
+          Compress-Archive -Path $stage -DestinationPath "Vesper-$tag.zip" -Force
 
       - name: Publish GitHub Release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release create "${TAG}" "Vesper-${TAG}.zip" \
-            --title "Vesper ${TAG}" \
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.0.0" }
+          $notes = @(
+            "### Unduhan Cepat (Disarankan untuk Pengguna Baru)",
+            "- **vesper.exe (Vesper-RS Native Rust, ~1.9 MB)**: Langsung klik dua kali untuk menjalankan - tanpa install Python, tanpa install Rust, dan tanpa ekstrak folder.",
+            "- Jika muncul peringatan biru Windows SmartScreen (Windows protected your PC), klik **More info** lalu **Run anyway**.",
+            "",
+            "### Arsip Edisi Python (Opsional)",
+            "- **Vesper-$tag.zip**: Paket source & installer Pasang_Vesper.bat untuk edisi Python/PySide6."
+          ) -join "`n"
+          gh release create $tag "vesper.exe" "Vesper-$tag.zip" `
+            --title "Vesper $tag" `
+            --notes $notes `
             --generate-notes

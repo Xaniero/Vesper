@@ -43,18 +43,28 @@ Vesper menggabungkan kontrol musik dan lirik sinkron, dock peluncur aplikasi mel
 
 ## Cara Pemasangan
 
-### Pemasangan Otomatis (Tanpa Python Terpasang)
-1. Unduh seluruh file dari repositori ini (atau paket rilis terbaru di halaman **Releases**).
+### Cara Paling Mudah (Vesper-RS Native — 1 File `.exe`, ~1.9 MB)
+Cocok untuk semua pengguna Windows 10 & 11 (tanpa perlu install Python maupun Rust):
+1. Buka halaman **[Rilis Terbaru (Releases)](https://github.com/Xaniero/Vesper/releases/latest)**.
+2. Unduh file **`vesper.exe`**.
+3. Pindahkan `vesper.exe` ke folder permanen (misalnya `Documents\Vesper\vesper.exe`), lalu klik dua kali untuk menjalankan.
+4. Jika muncul peringatan biru Windows SmartScreen (*"Windows protected your PC"*), klik **More info** -> **Run anyway**.
+5. Untuk menjalankan otomatis saat Windows menyala, klik logo **`V`** di Dock -> **Taskbar & Dock** -> aktifkan **Autostart Windows**.
+
+> **Catatan Windows 11:** Jika fitur **Smart App Control** Windows 11 aktif, file `.exe` tanpa sertifikat *code-signing* komersial dapat diblokir oleh Windows. Jika ingin tetap menggunakannya dengan Smart App Control aktif, gunakan opsi **Edisi Python** di bawah.
+
+### Edisi Python (Pemasangan Otomatis)
+1. Unduh **`Vesper-vX.X.X.zip`** dari halaman **[Releases](https://github.com/Xaniero/Vesper/releases/latest)**.
 2. Ekstrak folder ke lokasi permanen (misalnya `C:\Apps\Vesper`).
 3. Klik dua kali **`Pasang_Vesper.bat`**. Installer akan mengunduh runtime Python embeddable, memasang dependensi `PySide6`, membuat shortcut **Vesper** di Desktop, lalu menjalankan aplikasi otomatis.
 
-### Menjalankan dari Source (Sudah Punya Python 3.10+)
+### Build Vesper-RS dari Source (Rust)
 ```powershell
 git clone https://github.com/Xaniero/Vesper.git
-cd Vesper
-pip install -r requirements.txt
-pythonw vesper.pyw
+cd Vesper\Vesper-RS
+cargo build --release
 ```
+Hasil build tersedia di `target\release\vesper.exe`.
 
 ---
 
