@@ -1,77 +1,103 @@
 <p align="center">
-  <img src="assets/vesper-banner.png" alt="Vesper - Dynamic Island, Floating Dock & Liquid Glass Widgets untuk Windows" width="640" />
+  <img src="assets/vesper-banner.png" alt="Vesper - Native Desktop Shell untuk Windows 10 & 11" width="640" />
 </p>
 
 # Vesper
 
-**Dynamic Island, Floating Dock, Menu Bar, Spotlight, dan Liquid Glass Widgets dalam satu aplikasi ringan untuk Windows 10 & 11.**
+**Desktop shell ringan untuk Windows 10 & 11 yang ditulis penuh dengan Rust, Win32 API, Direct2D/DirectWrite, WinRT SMTC, dan WASAPI.**
 
-> **Baru — Vesper-RS v2.0 (Native Rust + Direct2D):**
-> Versi native super ringan (~1.9 MB binary tunggal, zero WebView2/Python runtime) kini tersedia di folder [`Vesper-RS/`](Vesper-RS/README.md) dengan **Modular Floating Dock** (efek gelombang hover & tooltip), **Menu Bar Atas**, **Spotlight Search + Applications Grid (`Alt+Space`)**, **Color Picker Eyedropper**, **Control Center native**, **Dynamic Island 100 FPS**, dan **8 Desktop Glass Widgets**.
-
-Vesper menggabungkan kontrol musik dan lirik sinkron, dock peluncur aplikasi melayang, monitor CPU/GPU/RAM, kalender To-Do, cuaca, dan utilitas layar cepat ke dalam satu tampilan kaca yang seragam tanpa perlu memasang beberapa aplikasi kustomisasi terpisah.
+Vesper menggabungkan **Dynamic Island**, **Floating Dock Modular**, **Menu Bar Atas + Quick Control Center**, **Spotlight Search (`Alt + Space`)**, **Desktop Glass Widgets**, **BatteryHub nirkabel**, **Color Picker Layar**, dan **Drag-and-Drop Clipboard Shelf** ke dalam satu executable mandiri (~3.3 MB) tanpa ketergantungan Python maupun WebView2.
 
 ---
 
 ## Fitur Utama
 
 ### 1. Dynamic Island Interaktif
-- Kontrol media Windows (SMTC) dengan tampilan sampul album, durasi lagu, dan lirik sinkron.
-- Tombol cepat untuk menampilkan atau menyembunyikan lirik dengan garis pemisah tipis di tengah panel.
-- Pilihan warna kustom bergaya **Solid** maupun **Liquid Glass** yang kontras teksnya menyesuaikan otomatis.
-- Dilengkapi telemetri kecepatan jaringan, Clipboard Shelf, dan **Pomodoro Focus Timer**.
-- Otomatis bersembunyi saat game atau video diputar fullscreen sejati, namun tetap tampil saat aplikasi biasa seperti Chrome dimaksimalkan.
+- **3 Mode + Gesture Tarik:** Mode `Handle`, `Collapsed`, dan `Expanded` dengan animasi halus yang dapat ditarik ke bawah atau didorong ke atas dari seluruh permukaan kapsul (tetap responsif hingga transparansi `0%`).
+- **Kontrol Media Universal & Lirik Sinkron:** Mendukung WinRT SMTC, foobar2000, Spotify, serta pemutar media di browser (YouTube Web / Chromium / Firefox) lengkap dengan cover album terverifikasi artis, running lyrics sinkron, klik baris lirik untuk seek, dan kalibrasi offset waktu lirik.
+- **Drag-and-Drop Clipboard Shelf:** Tarik file, gambar, atau folder dari File Explorer langsung ke Dynamic Island atau Dock bawah untuk menyimpannya sementara. Item di dalam Shelf bisa diseret balik keluar (native OLE drag-and-drop) ke WhatsApp, Browser, Discord, atau Explorer, diklik untuk salin file (`Ctrl+V`), dibuka langsung, atau di-**Pin** agar tidak ikut terhapus saat dibersihkan.
+- **Audio Hub 3-Tab & Pomodoro Timer:** Pengatur volume per-aplikasi (WASAPI Sound Mixer), pemilih perangkat Output/Input Mic, dan Focus Timer bawaan.
+- **Auto-Hide Fullscreen:** Otomatis bersembunyi saat game atau video diputar fullscreen sejati.
 
-### 2. Floating Dock Fleksibel
-- Mendukung tiga gaya tata letak: **Pills**, **Bar**, dan **Centered Capsule**.
-- Mendukung aplikasi Desktop (`.exe`), Microsoft Store, serta pintasan web yang terbuka di browser utama pilihan Anda.
-- Tombol **Kunci Widget** terdedikasi langsung di Dock sehingga posisi widget tetap bisa dikunci meski widget jam tidak dipakai.
-- Klik kanan ikon aplikasi atau tombol lompat musik langsung membuka menu konteks yang sesuai.
+### 2. Floating Dock Modular & Multi-Monitor
+- **4 Gaya Tata Letak:** `Modular`, `Pills`, `Capsule`, dan `Bar` dengan efek gelombang hover, tooltip melayang, dan animasi auto-dodge saat jendela dimaksimalkan.
+- **Aplikasi, Link Web & Running Apps:** Mendukung aplikasi `.exe`, aplikasi Microsoft Store (UWP/MSIX), link website kustom dengan badge warna khusus, serta strip aplikasi berjalan yang dapat di-scroll hingga 24 jendela.
+- **Modul Terintegrasi:** Jam digital, mini media player, cuaca live, ring baterai/CPU, modul **BatteryHub** terpisah, tombol kunci widget, serta tombol matikan Vesper.
+- **Multi-Monitor Follow Cursor & Opsi Timpa Taskbar:** Dock bisa berpindah otomatis mengikuti layar tempat kursor berada dan mendukung opsi menimpa Taskbar Windows dengan pemulihan otomatis saat Vesper ditutup.
 
-### 3. Liquid Glass Widgets
-- **Jam & Tanggal**, **Cuaca Lokal**, **Monitor Sistem (CPU, GPU, RAM)**, **Pemutar Media**, **Kalender & To-Do** (mendukung sinkronisasi `.ics`), **Favorites**, serta **Search Bar & Greeting**.
-- Ukuran font seluruh widget menyesuaikan secara proporsional saat widget diperbesar atau diperkecil.
-- Dilengkapi **Quick Color Picker** dan **Screen Snip** untuk kebutuhan kerja harian.
+### 3. Menu Bar Atas & Quick Control Center
+- Bilah atas bergaya macOS dengan reservasi area kerja (`SHAppBarMessage`), judul & kontrol jendela aktif, overflow ikon System Tray yang bisa diklik kanan untuk buka/tutup aplikasi, serta tombol akses Spotlight dan Control Center.
+- **Quick Panel yang Bisa Diatur Ulang:** Panel kontrol cepat dengan latar blur untuk Wi-Fi, Bluetooth, Media, kecerahan layar, volume, screenshot, color picker, dan BatteryHub yang ukuran serta urutan tile-nya bisa diubah langsung.
 
-### 4. Ringan, Auto-Update & Tour Pengguna Baru
-- **Tour Interaktif Pertama Kali:** Panduan langkah demi langkah 5 tahap otomatis tampil saat pertama kali dibuka (bisa dilewati atau diulang kapan saja lewat Pengaturan -> Umum atau System Tray).
-- **Auto-Update 1 Klik:** Vesper memeriksa rilis terbaru di GitHub secara berkala dan memperbarui file aplikasi tanpa menghapus pengaturan maupun runtime Python Anda.
-- **Migrasi Otomatis dari Vela:** Pengguna lama Vela otomatis mendapatkan salinan tema, widget, dan daftar To-Do mereka saat pertama kali menjalankan Vesper.
-- **Ekspor & Impor Profil (`.json`)** serta opsi **Jalankan Otomatis Saat Windows Menyala** langsung lewat shortcut `pythonw.exe` tanpa skrip VBS.
+### 4. Desktop Glass Widgets & Sinkronisasi Kalender
+- **9 Widget Melayang:** Jam Analog/Digital, Cuaca Open-Meteo, Monitor Sistem & Suhu (CPU/GPU/RAM), Media Mini Player, Baterai Laptop, **BatteryHub Perangkat Nirkabel** (mouse/headset/controller via Bluetooth PnP, XInput, dan dongle HID 2.4GHz), Kalender & Agenda To-Do, Favorites Launcher, serta Search Bar + Sapaan.
+- **Sinkronisasi Kalender Eksternal (`.ics`):** Mendukung tautan `https://` / `webcal://` (Google Calendar, Outlook, Apple iCloud) maupun file `.ics` lokal, lengkap dengan warna tenggat To-Do otomatis dan daftar jadwal harian.
+- **Tata Letak Responsif:** Mendukung drag-and-drop langsung dari Galeri Widget ke desktop, ubah ukuran bebas, Magnetic Snap, kustomisasi warna/gaya per-widget (`Liquid Glass` atau `Solid`), transparansi `0%-100%`, serta tetap menempel di desktop saat `Win + D`.
+
+### 5. Control Center, Setup Wizard & Spotlight
+- **Setup Wizard Pertama Kali:** Deteksi otomatis resolusi, DPI, dan posisi taskbar Windows untuk memilih preset tata letak tanpa tabrakan.
+- **Control Center Native:** Pratinjau langsung sebelum menyimpan perubahan, Studio Warna HSL + Eyedropper layar (`#HEX`), pengelola aplikasi & link web, pengaturan kalender/cuaca/browser utama/pemutar musik, serta **Ekspor & Impor Template Profil (`.json`)** lintas PC.
+- **Spotlight Search (`Alt + Space`):** Pencarian aplikasi terpasang, Launchpad grid, pencarian file Desktop/Documents/Downloads, riwayat Clipboard, kalkulator cepat, dan pencarian web.
 
 ---
 
 ## Cara Pemasangan
 
-### Cara Paling Mudah (Vesper-RS Native — 1 File `.exe`, ~1.9 MB)
-Cocok untuk semua pengguna Windows 10 & 11 (tanpa perlu install Python maupun Rust):
+### Unduh Langsung (Disarankan)
+Cocok untuk semua pengguna Windows 10 & 11 tanpa perlu memasang Rust atau runtime tambahan:
+
 1. Buka halaman **[Rilis Terbaru (Releases)](https://github.com/Xaniero/Vesper/releases/latest)**.
-2. Unduh file **`vesper.exe`**.
-3. Pindahkan `vesper.exe` ke folder permanen (misalnya `Documents\Vesper\vesper.exe`), lalu klik dua kali untuk menjalankan.
-4. Jika muncul peringatan biru Windows SmartScreen (*"Windows protected your PC"*), klik **More info** -> **Run anyway**.
-5. Untuk menjalankan otomatis saat Windows menyala, klik logo **`V`** di Dock -> **Taskbar & Dock** -> aktifkan **Autostart Windows**.
+2. Unduh **`vesper.exe`** (atau **`Vesper-vX.X.X-Portable.zip`**).
+3. Pindahkan `vesper.exe` ke folder permanen (misalnya `Documents\Vesper\vesper.exe`), lalu jalankan dengan klik dua kali.
+4. Jika muncul peringatan biru Windows SmartScreen (*"Windows protected your PC"*), klik **More info** lalu **Run anyway**.
+5. Ikuti **Setup Wizard** singkat untuk memilih tema, posisi taskbar, dan tata letak widget.
+6. Untuk menjalankan otomatis saat Windows menyala, buka **Control Center** -> **Taskbar & Dock** -> aktifkan **Autostart Windows**.
 
-> **Catatan Windows 11:** Jika fitur **Smart App Control** Windows 11 aktif, file `.exe` tanpa sertifikat *code-signing* komersial dapat diblokir oleh Windows. Jika ingin tetap menggunakannya dengan Smart App Control aktif, gunakan opsi **Edisi Python** di bawah.
+> **Catatan Smart App Control (Windows 11):** Karena `vesper.exe` adalah proyek open-source tanpa sertifikat *code-signing* berbayar, fitur Smart App Control Windows 11 dapat memblokir executable dari internet. Pengguna yang mengaktifkan Smart App Control dapat melakukan build mandiri langsung dari source code di bawah ini.
 
-### Edisi Python (Pemasangan Otomatis)
-1. Unduh **`Vesper-vX.X.X.zip`** dari halaman **[Releases](https://github.com/Xaniero/Vesper/releases/latest)**.
-2. Ekstrak folder ke lokasi permanen (misalnya `C:\Apps\Vesper`).
-3. Klik dua kali **`Pasang_Vesper.bat`**. Installer akan mengunduh runtime Python embeddable, memasang dependensi `PySide6`, membuat shortcut **Vesper** di Desktop, lalu menjalankan aplikasi otomatis.
+### Build dari Source (Rust)
+Prasyarat: Rust toolchain (`stable-x86_64-pc-windows-msvc`) dan Visual Studio Build Tools (Desktop development with C++ + Windows 10/11 SDK).
 
-### Build Vesper-RS dari Source (Rust)
 ```powershell
 git clone https://github.com/Xaniero/Vesper.git
-cd Vesper\Vesper-RS
+cd Vesper
+cargo test
 cargo build --release
 ```
-Hasil build tersedia di `target\release\vesper.exe`.
+
+Hasil kompilasi tersedia di `target\release\vesper.exe`.
 
 ---
 
-## Aset Brand
+## Struktur Proyek
 
-- [assets/vesper-icon.svg](assets/vesper-icon.svg) / [assets/vesper-icon.png](assets/vesper-icon.png) / [Vesper.ico](Vesper.ico)
-- [assets/vesper-banner.svg](assets/vesper-banner.svg) / [assets/vesper-banner.png](assets/vesper-banner.png)
+```text
+Vesper/
+├── src/
+│   ├── main.rs            # Entry point, event loop Win32, tray, hotkey, sinkronisasi layanan
+│   ├── island.rs          # Dynamic Island, lirik sinkron, Clipboard Shelf, Pomodoro, Audio Hub
+│   ├── dock.rs            # Floating Dock modular, hover wave, multi-monitor follow cursor
+│   ├── menubar.rs         # Menu Bar atas, Quick Control Center, System Tray overflow
+│   ├── widgets.rs         # 9 Desktop Glass Widgets & tata letak responsif
+│   ├── settings_ui.rs     # Control Center native, Studio Warna, Galeri Widget, Ekspor/Impor
+│   ├── onboarding.rs      # Setup Wizard pertama kali
+│   ├── spotlight.rs       # Spotlight Search & Applications Grid (Alt+Space)
+│   ├── color_picker.rs    # Eyedropper warna layar (#HEX / RGB / HSL)
+│   ├── media.rs           # WinRT SMTC, foobar2000, WASAPI + fallback browser, LRCLIB/iTunes
+│   ├── audio.rs           # WASAPI Sound Mixer per-aplikasi & pengalih perangkat audio
+│   ├── peripherals.rs     # BatteryHub (Bluetooth PnP, XInput, dongle HID 2.4GHz)
+│   ├── calendar_sync.rs   # Parser & sinkronisasi kalender eksternal (.ics / webcal / https)
+│   ├── weather.rs         # Layanan cuaca & geocoding Open-Meteo
+│   ├── config.rs          # Skema pengaturan JSON, tema, sanitasi
+│   ├── render.rs          # Mesin grafis Direct2D/DirectWrite & layered surface
+│   └── platform.rs        # Win32 helper, file drop, OLE drag-out, Taskbar guard, monitor sistem
+├── assets/                # Ikon & banner brand Vesper
+├── build.rs               # Kompilasi resource ikon & metadata versi Windows
+├── vesper.rc              # Resource ikon & VERSIONINFO Windows
+└── Cargo.toml             # Konfigurasi crate Rust
+```
+
+---
 
 ## Lisensi
 

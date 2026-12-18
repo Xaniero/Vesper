@@ -14,8 +14,8 @@ use windows::Media::Control::{
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator,
+    eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -133,14 +133,25 @@ impl MediaController {
             let mut win32_key = String::new();
             let mut win32_elapsed = 0.0f64;
             let mut win32_last = Instant::now();
+            let mut web_key = String::new();
+            let mut web_last_track: Option<(String, String, String, isize)> = None;
+            let mut web_elapsed = 0.0f64;
+            let mut web_last = Instant::now();
             let mut smtc_fallback_pos: HashMap<String, (f64, Instant)> = HashMap::new();
             let mut thumb_cache: HashMap<String, Vec<u8>> = HashMap::new();
 
-            let mgr = MediaManager::RequestAsync()
+            let mut mgr = MediaManager::RequestAsync()
                 .ok()
                 .and_then(|op| op.get().ok());
+            let mut last_mgr_retry = Instant::now();
 
             while !stop_bg.load(Ordering::Relaxed) {
+                if mgr.is_none() && last_mgr_retry.elapsed() >= Duration::from_secs(5) {
+                    mgr = MediaManager::RequestAsync()
+                        .ok()
+                        .and_then(|op| op.get().ok());
+                    last_mgr_retry = Instant::now();
+                }
                 let pending_cmds: Vec<MediaCmd> = {
                     let mut g = cmds_bg.lock().unwrap();
                     std::mem::take(&mut *g)
@@ -269,13 +280,14 @@ impl MediaController {
                     }
                 }
 
-                // Desktop player window fallback (e.g. foobar2000 without SMTC / WASAPI Exclusive)
+                // Desktop player & Web Browser window fallback (foobar2000 / YouTube / Spotify Web when SMTC misses them)
                 let smtc_ids_low: String = sessions_out
                     .iter()
                     .map(|i| format!("{} {}", i.app_id, i.app_name).to_lowercase())
                     .collect::<Vec<_>>()
                     .join(" ");
-                for win in list_open_taskbar_windows(std::process::id()) {
+                let open_wins = list_open_taskbar_windows(std::process::id());
+                for win in &open_wins {
                     let key = win.proc_name.to_lowercase();
                     if !is_desktop_player(&key) || smtc_ids_low.contains(&key) {
                         continue;
@@ -315,6 +327,81 @@ impl MediaController {
                         plain_lyrics: String::new(),
                     });
                     break;
+                }
+
+                // Universal Web Browser fallback (YouTube / YouTube Music / Spotify Web / SoundCloud via WASAPI + Window Title)
+                if web_bg.load(Ordering::Relaxed) {
+                    let has_smtc_browser = sessions_out
+                        .iter()
+                        .any(|i| !i.is_win32 && is_browser_id(&i.app_id) && (i.is_playing || !i.title.is_empty()));
+                    if !has_smtc_browser {
+                        let active_audio = unsafe { active_wasapi_audio_procs() };
+                        let mut found_web: Option<(String, String, String, String, isize, bool)> = None;
+                        for win in &open_wins {
+                            let key = win.proc_name.to_lowercase();
+                            if !is_browser_id(&key) {
+                                continue;
+                            }
+                            if let Some((title, artist, site)) = parse_browser_media_title(&win.title) {
+                                let playing = active_audio.contains(&key);
+                                let app_label = format!("{site} ({})", clean_app_name(&key).replace(" Web", ""));
+                                if playing || found_web.is_none() {
+                                    found_web = Some((key.clone(), app_label, title, artist, win.hwnd, playing));
+                                    if playing {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if found_web.is_none() {
+                            if let Some((prev_key, prev_lbl, prev_title, prev_hwnd)) = &web_last_track {
+                                if active_audio.contains(prev_key) {
+                                    let (t, a) = prev_title
+                                        .split_once('\x1f')
+                                        .map(|(x, y)| (x.to_string(), y.to_string()))
+                                        .unwrap_or_else(|| (prev_title.clone(), String::new()));
+                                    found_web = Some((prev_key.clone(), prev_lbl.clone(), t, a, *prev_hwnd, true));
+                                }
+                            }
+                        }
+                        if let Some((bkey, app_label, title, artist, hwnd, is_playing)) = found_web {
+                            web_last_track = Some((
+                                bkey.clone(),
+                                app_label.clone(),
+                                format!("{title}\x1f{artist}"),
+                                hwnd,
+                            ));
+                            let now = Instant::now();
+                            let tk = format!("{bkey}|{artist}|{title}");
+                            if tk != web_key {
+                                web_key = tk;
+                                web_elapsed = 0.0;
+                            } else if is_playing {
+                                web_elapsed += now.duration_since(web_last).as_secs_f64().min(5.0);
+                            }
+                            web_last = now;
+                            sessions_out.push(MediaInfo {
+                                app_id: format!("web:{bkey}"),
+                                app_name: app_label,
+                                title,
+                                artist,
+                                album: String::new(),
+                                is_playing,
+                                is_win32: true,
+                                hwnd,
+                                position_sec: web_elapsed,
+                                duration_sec: 0.0,
+                                captured_at: Some(now),
+                                can_seek: false,
+                                lyric_offset_sec: 0.0,
+                                art_bytes: Vec::new(),
+                                synced_lyrics: Vec::new(),
+                                plain_lyrics: String::new(),
+                            });
+                        }
+                    } else {
+                        web_last_track = None;
+                    }
                 }
 
                 // Enrich any foobar2000 session (SMTC or Win32) with %TEMP%\vesper_fb2k_state.json + lyrics!
@@ -592,9 +679,96 @@ fn read_thumbnail_bytes(
 
 fn is_browser_id(s: &str) -> bool {
     let low = s.to_lowercase();
-    ["brave", "chrome", "msedge", "firefox", "opera", "vivaldi", "arc", "zen"]
+    ["brave", "chrome", "msedge", "firefox", "opera", "vivaldi", "arc", "zen", "floorp", "thorium", "waterfox"]
         .iter()
         .any(|k| low.contains(k))
+}
+
+pub fn parse_browser_media_title(window_title: &str) -> Option<(String, String, &'static str)> {
+    let mut raw = window_title.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    // Strip trailing browser brand names
+    let browser_sufs = [
+        " - Google Chrome",
+        " - Brave",
+        " - Microsoft Edge",
+        " - Mozilla Firefox",
+        " - Opera",
+        " - Opera GX",
+        " - Vivaldi",
+        " - Arc",
+        " - Zen Browser",
+        " - Floorp",
+        " - Thorium",
+        " — Mozilla Firefox",
+        " — Zen Browser",
+    ];
+    for suf in browser_sufs {
+        if raw.len() > suf.len() && raw.to_lowercase().ends_with(&suf.to_lowercase()) {
+            raw.truncate(raw.len() - suf.len());
+            raw = raw.trim().to_string();
+            break;
+        }
+    }
+    // Strip leading notification count like "(2) " or "(14) "
+    if raw.starts_with('(') {
+        if let Some(end_p) = raw.find(')') {
+            if end_p > 1 && raw[1..end_p].chars().all(|c| c.is_ascii_digit()) {
+                raw = raw[end_p + 1..].trim().to_string();
+            }
+        }
+    }
+    let site_markers: [(&str, &str); 6] = [
+        (" - YouTube Music", "YouTube Music"),
+        (" - YouTube", "YouTube"),
+        (" - SoundCloud", "SoundCloud"),
+        (" | SoundCloud", "SoundCloud"),
+        (" - Twitch", "Twitch"),
+        (" • Spotify", "Spotify Web"),
+    ];
+    let mut site: Option<&'static str> = None;
+    for (suf, label) in site_markers {
+        if raw.len() > suf.len() && raw.to_lowercase().ends_with(&suf.to_lowercase()) {
+            raw.truncate(raw.len() - suf.len());
+            raw = raw.trim().to_string();
+            site = Some(label);
+            break;
+        }
+    }
+    if site.is_none() {
+        let low = raw.to_lowercase();
+        for (marker, label) in [
+            (" - youtube music - ", "YouTube Music"),
+            (" - youtube - ", "YouTube"),
+            (" - soundcloud - ", "SoundCloud"),
+        ] {
+            if let Some(pos) = low.rfind(marker) {
+                raw.truncate(pos);
+                raw = raw.trim().to_string();
+                site = Some(label);
+                break;
+            }
+        }
+    }
+    let site_name = site?;
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("YouTube")
+        || raw.eq_ignore_ascii_case("YouTube Music")
+        || raw.eq_ignore_ascii_case("Home")
+        || raw.eq_ignore_ascii_case("Subscriptions")
+    {
+        return None;
+    }
+    if let Some((left, right)) = raw.split_once(" - ") {
+        let a = left.trim().to_string();
+        let t = right.trim().to_string();
+        if !t.is_empty() {
+            return Some((t, a, site_name));
+        }
+    }
+    Some((raw, site_name.to_string(), site_name))
 }
 
 fn is_desktop_player(s: &str) -> bool {
@@ -1173,6 +1347,39 @@ unsafe fn find_wasapi_app_volume(
     matched
 }
 
+unsafe fn active_wasapi_audio_procs() -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        return out;
+    };
+    let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+        return out;
+    };
+    let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+        return out;
+    };
+    let Ok(enumerator) = mgr.GetSessionEnumerator() else {
+        return out;
+    };
+    let count = enumerator.GetCount().unwrap_or(0);
+    for i in 0..count {
+        let Ok(ctrl) = enumerator.GetSession(i) else { continue };
+        if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+            continue;
+        }
+        let Ok(ctrl2): windows::core::Result<IAudioSessionControl2> = ctrl.cast() else { continue };
+        let pid = ctrl2.GetProcessId().unwrap_or(0);
+        if pid == 0 {
+            continue;
+        }
+        let (proc_low, _) = get_hwnd_proc_info(pid);
+        if !proc_low.is_empty() {
+            out.insert(proc_low);
+        }
+    }
+    out
+}
+
 pub fn format_duration(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
     format!("{:02}:{:02}", s / 60, s % 60)
@@ -1447,5 +1654,18 @@ mod tests {
         assert!((pct_to_fb_db(100) - 0.0).abs() < 0.01);
         assert_eq!(fb_db_to_pct(-100.0), 0);
         assert_eq!(fb_db_to_pct(0.0), 100);
+    }
+
+    #[test]
+    fn parses_youtube_and_web_browser_window_titles() {
+        assert_eq!(
+            parse_browser_media_title("(2) DopeNation - Kakalika (Lyrics) - YouTube - Google Chrome"),
+            Some(("Kakalika (Lyrics)".into(), "DopeNation".into(), "YouTube"))
+        );
+        assert_eq!(
+            parse_browser_media_title("IVE - Wild Bird - YouTube Music - Brave"),
+            Some(("Wild Bird".into(), "IVE".into(), "YouTube Music"))
+        );
+        assert_eq!(parse_browser_media_title("YouTube - Google Chrome"), None);
     }
 }

@@ -27,9 +27,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC, HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -37,13 +37,17 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, UpdateLayeredWindow, HICON, ULW_ALPHA,
 };
 
 use crate::config::{Rgb, SurfaceStyle};
-use crate::platform::to_wide;
+use crate::peripherals::DeviceKind;
+use crate::platform::{find_uwp_logo_png, to_wide};
 
 pub fn color_f(rgb: Rgb, alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -341,14 +345,16 @@ impl GfxEngine {
         } else {
             let c0 = rgb.lighten(if surface.is_light { 10 } else { 16 });
             let c1 = rgb.lighten(if surface.is_light { -8 } else { -4 });
+            let a0 = base_a.saturating_add(top_boost).clamp(2, 244);
+            let a1 = base_a.saturating_add(bot_boost).clamp(2, 248);
             [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: color_f(c0, (base_a.saturating_add(top_boost).min(244)) as f32 / 255.0),
+                    color: color_f(c0, a0 as f32 / 255.0),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: color_f(c1, (base_a.saturating_add(bot_boost).min(248)) as f32 / 255.0),
+                    color: color_f(c1, a1 as f32 / 255.0),
                 },
             ]
         };
@@ -568,6 +574,112 @@ impl GfxEngine {
                         radiusY: 1.3,
                     };
                     self.rt.FillRoundedRectangle(&fr, &fbr);
+                }
+            }
+        }
+    }
+
+    pub fn draw_device_icon(&self, kind: DeviceKind, cx: f32, cy: f32, sz: f32, col: D2D1_COLOR_F) {
+        let Ok(br) = self.brush(col) else { return };
+        let s = sz.clamp(10.0, 26.0);
+        let sw = (s * 0.105).clamp(1.15, 1.85);
+        unsafe {
+            match kind {
+                DeviceKind::Mouse => {
+                    let hw = s * 0.30;
+                    let hh = s * 0.44;
+                    let body = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh },
+                        radiusX: hw,
+                        radiusY: hw,
+                    };
+                    self.rt.DrawRoundedRectangle(&body, &br, sw, None);
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: cx, y: cy - hh * 0.58 },
+                        D2D_POINT_2F { x: cx, y: cy - hh * 0.10 },
+                        &br,
+                        sw * 1.15,
+                        None,
+                    );
+                }
+                DeviceKind::Headphone => {
+                    let r = s * 0.38;
+                    let steps = 10;
+                    for i in 0..steps {
+                        let a0 = std::f32::consts::PI + (std::f32::consts::PI * (i as f32) / (steps as f32));
+                        let a1 = std::f32::consts::PI + (std::f32::consts::PI * ((i + 1) as f32) / (steps as f32));
+                        self.rt.DrawLine(
+                            D2D_POINT_2F { x: cx + a0.cos() * r, y: cy + 0.08 * s + a0.sin() * r },
+                            D2D_POINT_2F { x: cx + a1.cos() * r, y: cy + 0.08 * s + a1.sin() * r },
+                            &br,
+                            sw,
+                            None,
+                        );
+                    }
+                    let cup_w = s * 0.18;
+                    let cup_h = s * 0.34;
+                    let lc = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - r - cup_w * 0.35, top: cy + 0.04 * s, right: cx - r + cup_w * 0.65, bottom: cy + 0.04 * s + cup_h },
+                        radiusX: cup_w * 0.45,
+                        radiusY: cup_w * 0.45,
+                    };
+                    let rc = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx + r - cup_w * 0.65, top: cy + 0.04 * s, right: cx + r + cup_w * 0.35, bottom: cy + 0.04 * s + cup_h },
+                        radiusX: cup_w * 0.45,
+                        radiusY: cup_w * 0.45,
+                    };
+                    self.rt.FillRoundedRectangle(&lc, &br);
+                    self.rt.FillRoundedRectangle(&rc, &br);
+                }
+                DeviceKind::Keyboard => {
+                    let hw = s * 0.46;
+                    let hh = s * 0.28;
+                    let body = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh },
+                        radiusX: s * 0.10,
+                        radiusY: s * 0.10,
+                    };
+                    self.rt.DrawRoundedRectangle(&body, &br, sw, None);
+                    for k in -2..=2 {
+                        let kx = cx + (k as f32) * (s * 0.15);
+                        self.rt.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: cy - hh * 0.30 }, radiusX: s * 0.045, radiusY: s * 0.045 },
+                            &br,
+                        );
+                    }
+                    self.rt.DrawLine(
+                        D2D_POINT_2F { x: cx - hw * 0.45, y: cy + hh * 0.36 },
+                        D2D_POINT_2F { x: cx + hw * 0.45, y: cy + hh * 0.36 },
+                        &br,
+                        sw,
+                        None,
+                    );
+                }
+                DeviceKind::Gamepad => {
+                    let hw = s * 0.46;
+                    let hh = s * 0.28;
+                    let body = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh },
+                        radiusX: hh * 0.85,
+                        radiusY: hh * 0.85,
+                    };
+                    self.rt.DrawRoundedRectangle(&body, &br, sw, None);
+                    let lx = cx - hw * 0.46;
+                    let arm = s * 0.11;
+                    self.rt.DrawLine(D2D_POINT_2F { x: lx - arm, y: cy }, D2D_POINT_2F { x: lx + arm, y: cy }, &br, sw, None);
+                    self.rt.DrawLine(D2D_POINT_2F { x: lx, y: cy - arm }, D2D_POINT_2F { x: lx, y: cy + arm }, &br, sw, None);
+                    let dr = (s * 0.06).max(1.0);
+                    self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + hw * 0.34, y: cy - hh * 0.24 }, radiusX: dr, radiusY: dr }, &br);
+                    self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + hw * 0.56, y: cy + hh * 0.22 }, radiusX: dr, radiusY: dr }, &br);
+                }
+                DeviceKind::Other => {
+                    let h = s * 0.38;
+                    let w = s * 0.24;
+                    self.rt.DrawLine(D2D_POINT_2F { x: cx, y: cy - h }, D2D_POINT_2F { x: cx, y: cy + h }, &br, sw, None);
+                    self.rt.DrawLine(D2D_POINT_2F { x: cx, y: cy - h }, D2D_POINT_2F { x: cx + w, y: cy - h * 0.45 }, &br, sw, None);
+                    self.rt.DrawLine(D2D_POINT_2F { x: cx + w, y: cy - h * 0.45 }, D2D_POINT_2F { x: cx - w * 0.85, y: cy + h * 0.45 }, &br, sw, None);
+                    self.rt.DrawLine(D2D_POINT_2F { x: cx, y: cy + h }, D2D_POINT_2F { x: cx + w, y: cy + h * 0.45 }, &br, sw, None);
+                    self.rt.DrawLine(D2D_POINT_2F { x: cx + w, y: cy + h * 0.45 }, D2D_POINT_2F { x: cx - w * 0.85, y: cy - h * 0.45 }, &br, sw, None);
                 }
             }
         }
@@ -1074,7 +1186,7 @@ impl GfxEngine {
             return cached.clone();
         }
         let bmp = self.extract_exe_icon_bitmap(exe_path);
-        if self.icon_cache.len() > 64 {
+        if self.icon_cache.len() > 256 {
             self.icon_cache.clear();
         }
         self.icon_cache.insert(key, bmp.clone());
@@ -1082,6 +1194,142 @@ impl GfxEngine {
     }
 
     fn extract_exe_icon_bitmap(&self, exe_path: &str) -> Option<ID2D1Bitmap> {
+        let low = exe_path.trim().to_lowercase();
+        if low.starts_with("shell:") {
+            return self
+                .extract_shell_item_image(exe_path, true)
+                .or_else(|| self.extract_shell_item_image(exe_path, false));
+        }
+        if low.contains(r"\windowsapps\") {
+            if let Some(bytes) = find_uwp_logo_png(exe_path) {
+                if let Some(dec) = self.decode_image_pixels(&bytes) {
+                    if let Some(bmp) = self.bitmap_from_bgra(dec.width, dec.height, &dec.bgra) {
+                        return Some(bmp);
+                    }
+                }
+            }
+            if let Some(bmp) = self
+                .extract_shell_item_image(exe_path, true)
+                .or_else(|| self.extract_shell_item_image(exe_path, false))
+            {
+                return Some(bmp);
+            }
+        }
+        if let Some(bmp) = self.extract_shell_item_image(exe_path, true) {
+            return Some(bmp);
+        }
+        self.extract_shgetfileinfo_bitmap(exe_path)
+    }
+
+    fn extract_shell_item_image(&self, path: &str, icon_only: bool) -> Option<ID2D1Bitmap> {
+        let wide = to_wide(path.trim());
+        unsafe {
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+            let flags = if icon_only {
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK
+            } else {
+                SIIGBF_BIGGERSIZEOK
+            };
+            let hbmp = factory.GetImage(SIZE { cx: 64, cy: 64 }, flags).ok()?;
+            if hbmp.0.is_null() {
+                return None;
+            }
+            let out = self.hbitmap_to_d2d_bitmap(hbmp);
+            let _ = DeleteObject(hbmp);
+            out
+        }
+    }
+
+    fn hbitmap_to_d2d_bitmap(&self, hbmp: HBITMAP) -> Option<ID2D1Bitmap> {
+        unsafe {
+            let mut bm = BITMAP::default();
+            if GetObjectW(hbmp, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+                return None;
+            }
+            let w = bm.bmWidth.unsigned_abs();
+            let h = bm.bmHeight.unsigned_abs();
+            if w == 0 || h == 0 || w > 512 || h > 512 {
+                return None;
+            }
+            let hdc = CreateCompatibleDC(HDC::default());
+            if hdc.0.is_null() {
+                return None;
+            }
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let lines = GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                h,
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteDC(hdc);
+            if lines == 0 {
+                return None;
+            }
+            let mut any_alpha = false;
+            let mut needs_premul = false;
+            for px in buf.chunks_exact(4) {
+                if px[3] != 0 {
+                    any_alpha = true;
+                }
+                if px[0] > px[3] || px[1] > px[3] || px[2] > px[3] {
+                    needs_premul = true;
+                }
+            }
+            if !any_alpha {
+                for px in buf.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            } else if needs_premul {
+                for px in buf.chunks_exact_mut(4) {
+                    let a = px[3] as u16;
+                    px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                    px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                    px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+                }
+            }
+            self.bitmap_from_bgra(w, h, &buf)
+        }
+    }
+
+    fn bitmap_from_bgra(&self, w: u32, h: u32, bgra: &[u8]) -> Option<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            self.rt
+                .CreateBitmap(
+                    windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: w, height: h },
+                    Some(bgra.as_ptr() as *const _),
+                    w * 4,
+                    &props,
+                )
+                .ok()
+        }
+    }
+
+    fn extract_shgetfileinfo_bitmap(&self, exe_path: &str) -> Option<ID2D1Bitmap> {
         let wide = to_wide(exe_path);
         let mut sfi = SHFILEINFOW::default();
         unsafe {

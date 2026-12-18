@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod calendar_sync;
 mod color_picker;
 mod config;
 mod dock;
 mod island;
 mod media;
 mod menubar;
+mod onboarding;
+mod peripherals;
 mod platform;
 mod render;
 mod settings_ui;
@@ -20,7 +23,7 @@ use std::mem::size_of;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, TME_LEAVE,
@@ -39,18 +42,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use calendar_sync::{CalendarSnapshot, ExternalCalendarService};
 use color_picker::{format_hex, ColorPickerEvent, ColorPickerOverlay};
 use config::{Settings, Theme};
 use dock::{DockClickEvent, FloatingDock};
 use island::DynamicIsland;
 use media::{MediaController, MediaSnapshot};
 use menubar::{MenuBarEvent, TopMenuBar};
+use onboarding::{OnboardingEvent, OnboardingWizard};
+use peripherals::{PeripheralBatteryService, PeripheralSnapshot};
 use platform::{
-    acquire_single_instance, active_foreground_app_info, close_window, cursor_pos,
-    is_foreground_fullscreen, list_open_taskbar_windows, list_running_process_names,
-    minimize_window, set_taskbar_autohide, set_taskbar_hidden, to_wide, toggle_maximize_window,
-    trim_working_set, CaptureDetector, CaptureMode, HighResTimerGuard, OpenWindow, SystemMonitor,
-    SystemSnapshot, TaskbarGuard,
+    acquire_single_instance, active_foreground_app_info, close_tray_app_graceful, close_window,
+    cursor_pos, enable_file_drop, extract_dropped_files, is_foreground_fullscreen,
+    list_open_taskbar_windows, list_running_process_names, minimize_window, set_taskbar_autohide,
+    set_taskbar_hidden, start_file_drag_out, terminate_tray_app_process, to_wide,
+    toggle_maximize_window, trigger_tray_item, trim_working_set, CaptureDetector, CaptureMode,
+    HighResTimerGuard, OpenWindow, SystemMonitor, SystemSnapshot, TaskbarGuard, TrayAppItem,
+    TrayItemKind,
 };
 use render::GfxEngine;
 use settings_ui::{ControlCenter, SettingsSideEffect, SettingsTab};
@@ -63,6 +71,7 @@ const WM_SETCURSOR: u32 = 0x0020;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_DROPFILES: u32 = 0x0233;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_HOTKEY: u32 = 0x0312;
@@ -105,6 +114,9 @@ const CMD_WOPACITY_50: usize = 1027;
 const CMD_OPEN_SETTINGS_JSON: usize = 1030;
 const CMD_RELOAD_SETTINGS: usize = 1031;
 const CMD_RESTORE_TB: usize = 1032;
+const CMD_TRAY_OPEN: usize = 1050;
+const CMD_TRAY_CLOSE: usize = 1051;
+const CMD_TRAY_KILL: usize = 1052;
 const CMD_QUIT: usize = 1099;
 
 struct AppState {
@@ -119,18 +131,24 @@ struct AppState {
     color_picker: ColorPickerOverlay,
     widgets: WidgetManager,
     control_center: ControlCenter,
+    onboarding: OnboardingWizard,
     monitor: SystemMonitor,
     media: MediaController,
     weather: WeatherService,
+    calendar: ExternalCalendarService,
+    peripherals: PeripheralBatteryService,
     capture: CaptureDetector,
     taskbar_guard: TaskbarGuard,
     snap: SystemSnapshot,
     media_snap: MediaSnapshot,
     weather_snap: WeatherSnapshot,
+    cal_snap: CalendarSnapshot,
+    periph_snap: PeripheralSnapshot,
     open_wins: Vec<OpenWindow>,
     running_procs: HashSet<String>,
     host_hwnd: HWND,
     context_widget: Option<WidgetKind>,
+    context_tray_item: Option<TrayAppItem>,
     anim_tick: u64,
     tick_count: u64,
     suppressed_full: bool,
@@ -295,15 +313,51 @@ fn open_widget_context_menu_safe(kind: WidgetKind) {
     }
 }
 
+fn show_tray_item_context_menu(owner: HWND, item: &TrayAppItem) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |id: usize, txt: &str| {
+            let w = to_wide(txt);
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+        };
+        add(CMD_TRAY_OPEN, &format!("Buka / Tampilkan {}", item.name));
+        if item.kind == TrayItemKind::App && !item.proc_low.is_empty() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(CMD_TRAY_CLOSE, &format!("Tutup Aplikasi ({})", item.name));
+            add(CMD_TRAY_KILL, &format!("Matikan Paksa ({}.exe)", item.proc_low));
+        }
+        let pt = cursor_pos();
+        let _ = SetForegroundWindow(owner);
+        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y + 4, 0, owner, None);
+        let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+}
+
+fn open_tray_item_context_menu_safe(item: TrayAppItem) {
+    let owner = APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.context_tray_item = Some(item.clone());
+                return Some(st.host_hwnd);
+            }
+        }
+        None
+    });
+    if let Some(hwnd) = owner {
+        show_tray_item_context_menu(hwnd, &item);
+    }
+}
+
 fn apply_settings_side_effect(eff: SettingsSideEffect, st: &mut AppState) {
     match eff {
         SettingsSideEffect::None => {}
         SettingsSideEffect::VisualOnly => {
             st.theme = Theme::from_settings(&st.settings);
-            st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
-            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+            st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
+            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
             st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
-            st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+            st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
             if st.spotlight.visible {
                 st.spotlight.render(&mut st.gfx, &st.settings, &st.theme);
             }
@@ -311,24 +365,62 @@ fn apply_settings_side_effect(eff: SettingsSideEffect, st: &mut AppState) {
         SettingsSideEffect::SyncAll | SettingsSideEffect::RestoreTaskbar => {
             st.theme = Theme::from_settings(&st.settings);
             st.media.set_flags(st.settings.online_media_enrichment, st.settings.detect_web_media);
+            st.peripherals.set_enabled(st.settings.peripheral_battery_active());
+            st.periph_snap = st.peripherals.snapshot();
+            st.weather.update_config(
+                st.settings.weather_enabled,
+                st.settings.weather_city.clone(),
+                st.settings.weather_lat,
+                st.settings.weather_lon,
+            );
+            st.calendar.update_config(
+                st.settings.ext_cal_enabled,
+                st.settings.ext_cal_name.clone(),
+                st.settings.ext_cal_source.clone(),
+            );
+            st.cal_snap = st.calendar.snapshot();
             st.island.sync_settings(&st.settings);
             st.taskbar_guard.sync(
                 st.settings.show_dock,
                 st.settings.dock_auto_hide_win_taskbar,
                 st.settings.dock_replace_win_taskbar,
             );
+            st.menubar.set_appbar_enabled(st.settings.show_menubar);
             st.menubar.set_visible(st.settings.show_menubar && !st.suppressed_full && !st.suppressed_topbar);
             st.dock.set_visible(st.settings.show_dock && !st.suppressed_full);
             st.island.set_visible(st.settings.show_island && !st.suppressed_full && !st.suppressed_topbar);
+            st.widgets.reload_positions(&st.settings);
             st.widgets.sync_visibility(&st.settings, st.suppressed_full);
-            st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
-            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+            st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
+            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
             st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
-            st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+            st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
+        }
+        SettingsSideEffect::SyncCalendar => {
+            st.calendar.update_config(
+                st.settings.ext_cal_enabled,
+                st.settings.ext_cal_name.clone(),
+                st.settings.ext_cal_source.clone(),
+            );
+            st.calendar.refresh_now();
+            st.cal_snap = st.calendar.snapshot();
+            st.widgets.render_kind(WidgetKind::Calendar, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
+        }
+        SettingsSideEffect::SyncWeather => {
+            st.weather.update_config(
+                st.settings.weather_enabled,
+                st.settings.weather_city.clone(),
+                st.settings.weather_lat,
+                st.settings.weather_lon,
+            );
+            st.weather.refresh_now();
+            st.weather_snap = st.weather.snapshot();
+            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
+            st.widgets.render_kind(WidgetKind::Weather, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
         }
         SettingsSideEffect::ResetWidgetLayouts => {
             st.widgets.reset_all_layouts(&mut st.settings);
-            st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+            st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
         }
         SettingsSideEffect::ReloadFromFile => {
             handle_command(CMD_RELOAD_SETTINGS, st);
@@ -337,9 +429,25 @@ fn apply_settings_side_effect(eff: SettingsSideEffect, st: &mut AppState) {
             st.color_picker.open(false);
             st.color_picker.render(&mut st.gfx, &st.settings, &st.theme);
         }
+        SettingsSideEffect::OpenOnboarding => {
+            st.control_center.close_and_revert(&mut st.settings);
+            st.onboarding.open(&st.settings);
+            st.onboarding.render(&mut st.gfx, &st.theme);
+            return;
+        }
+        SettingsSideEffect::DropWidgetAt { id, x, y } => {
+            st.widgets.place_widget_by_id(id, x, y, &mut st.settings);
+            st.peripherals.set_enabled(st.settings.peripheral_battery_active());
+            st.widgets.sync_visibility(&st.settings, st.suppressed_full);
+            st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
+        }
+        SettingsSideEffect::QuitApp => {
+            handle_command(CMD_QUIT, st);
+            return;
+        }
     }
     if st.control_center.visible {
-        st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+        st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
     }
     if st.color_picker.visible {
         st.color_picker.render(&mut st.gfx, &st.settings, &st.theme);
@@ -350,8 +458,8 @@ fn handle_command(cmd_id: usize, st: &mut AppState) {
     let mut rerender_all = false;
     match cmd_id {
         CMD_OPEN_CONTROL_CENTER => {
-            st.control_center.open();
-            st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+            st.control_center.open(&st.settings);
+            st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
             return;
         }
         CMD_OPEN_SPOTLIGHT => {
@@ -372,6 +480,7 @@ fn handle_command(cmd_id: usize, st: &mut AppState) {
             st.settings.show_menubar = !st.settings.show_menubar;
             st.settings.save();
             st.island.sync_settings(&st.settings);
+            st.menubar.set_appbar_enabled(st.settings.show_menubar);
             st.menubar.set_visible(st.settings.show_menubar && !st.suppressed_full && !st.suppressed_topbar);
             rerender_all = true;
         }
@@ -444,6 +553,7 @@ fn handle_command(cmd_id: usize, st: &mut AppState) {
         }
         CMD_WIDGET_RESET_ALL => {
             st.widgets.reset_all_layouts(&mut st.settings);
+            st.settings.save();
             rerender_all = true;
         }
         CMD_WIDGET_HIDE_THIS => {
@@ -517,19 +627,29 @@ fn handle_command(cmd_id: usize, st: &mut AppState) {
         }
         CMD_RELOAD_SETTINGS => {
             st.settings = Settings::load();
+            st.control_center.sync_backup_after_reload(&st.settings);
             st.theme = Theme::from_settings(&st.settings);
             st.media.set_flags(st.settings.online_media_enrichment, st.settings.detect_web_media);
+            st.peripherals.set_enabled(st.settings.peripheral_battery_active());
+            st.periph_snap = st.peripherals.snapshot();
             st.weather.update_config(
                 st.settings.weather_enabled,
                 st.settings.weather_city.clone(),
                 st.settings.weather_lat,
                 st.settings.weather_lon,
             );
+            st.calendar.update_config(
+                st.settings.ext_cal_enabled,
+                st.settings.ext_cal_name.clone(),
+                st.settings.ext_cal_source.clone(),
+            );
+            st.cal_snap = st.calendar.snapshot();
             st.taskbar_guard.sync(
                 st.settings.show_dock,
                 st.settings.dock_auto_hide_win_taskbar,
                 st.settings.dock_replace_win_taskbar,
             );
+            st.menubar.set_appbar_enabled(st.settings.show_menubar);
             st.menubar.set_visible(st.settings.show_menubar && !st.suppressed_full && !st.suppressed_topbar);
             st.dock.set_visible(st.settings.show_dock && !st.suppressed_full);
             st.island.sync_settings(&st.settings);
@@ -538,19 +658,49 @@ fn handle_command(cmd_id: usize, st: &mut AppState) {
             st.widgets.sync_visibility(&st.settings, st.suppressed_full);
             rerender_all = true;
         }
+        CMD_TRAY_OPEN => {
+            if let Some(item) = st.context_tray_item.clone() {
+                st.menubar.close_menu();
+                trigger_tray_item(&item, &st.open_wins);
+                rerender_all = true;
+            }
+        }
+        CMD_TRAY_CLOSE => {
+            if let Some(item) = st.context_tray_item.clone() {
+                if !close_tray_app_graceful(&item.proc_low) {
+                    let _ = terminate_tray_app_process(&item.proc_low, st.own_pid);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                st.open_wins = list_open_taskbar_windows(st.own_pid);
+                st.running_procs = list_running_process_names();
+                st.menubar.refresh_tray(st.own_pid);
+                rerender_all = true;
+            }
+        }
+        CMD_TRAY_KILL => {
+            if let Some(item) = st.context_tray_item.clone() {
+                let _ = terminate_tray_app_process(&item.proc_low, st.own_pid);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                st.open_wins = list_open_taskbar_windows(st.own_pid);
+                st.running_procs = list_running_process_names();
+                st.menubar.refresh_tray(st.own_pid);
+                rerender_all = true;
+            }
+        }
         CMD_QUIT => {
+            st.menubar.set_appbar_enabled(false);
             TaskbarGuard::restore_now();
             unsafe { PostQuitMessage(0) };
         }
         _ => {}
     }
     if rerender_all {
-        st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
-        st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+        st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
+        st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
         st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
-        st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+        st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
         if st.control_center.visible {
-            st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+            st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
         }
         if st.spotlight.visible {
             st.spotlight.render(&mut st.gfx, &st.settings, &st.theme);
@@ -587,9 +737,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(st) = guard.as_mut() {
                         st.snap = st.monitor.capture();
-                        st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+                        st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
                         st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
-                        st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                        st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
                     }
                 }
             });
@@ -636,7 +786,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 if eff != SettingsSideEffect::None {
                                     apply_settings_side_effect(eff, st);
                                 } else if dirty {
-                                    st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                                    st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
                                 }
                             }
                         }
@@ -670,6 +820,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         } else if hwnd == st.control_center.hwnd {
                             st.control_center.apply_cursor();
                             handled = true;
+                        } else if hwnd == st.onboarding.hwnd {
+                            st.onboarding.apply_cursor();
+                            handled = true;
                         }
                     }
                 }
@@ -689,10 +842,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             }
                             consumed = true;
                         } else if wp.0 == 0x1B && hwnd == st.control_center.hwnd && st.control_center.visible {
-                            st.control_center.close();
+                            if st.control_center.close_and_revert(&mut st.settings) {
+                                apply_settings_side_effect(SettingsSideEffect::SyncAll, st);
+                            }
                             consumed = true;
                         } else if wp.0 == 0x1B && hwnd == st.color_picker.hwnd && st.color_picker.visible {
-                            st.color_picker.close();
+                            if st.color_picker.on_escape() {
+                                st.color_picker.render(&mut st.gfx, &st.settings, &st.theme);
+                            }
                             consumed = true;
                         }
                     }
@@ -708,37 +865,70 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if let Some(st) = guard.as_mut() {
                         if st.widgets.is_dragging() {
                             if let Some(k) = st.widgets.on_left_up(&mut st.settings) {
-                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
                             }
                         }
                         if st.island.is_dragging() && st.island.on_left_up(&mut st.settings) {
                             st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
                         }
                         if st.control_center.is_dragging() {
-                            st.control_center.on_left_up(&st.settings);
+                            let (dirty, eff) = st.control_center.on_left_up(&mut st.settings);
+                            if eff != SettingsSideEffect::None {
+                                apply_settings_side_effect(eff, st);
+                            } else if dirty {
+                                st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
+                            }
                         }
-                        if st.color_picker.is_dragging() {
-                            st.color_picker.on_left_up();
+                        if st.onboarding.is_dragging() {
+                            st.onboarding.on_left_up();
+                        }
+                        if st.color_picker.is_dragging() && st.color_picker.on_capture_lost() {
+                            st.color_picker.render(&mut st.gfx, &st.settings, &st.theme);
+                        }
+                        if st.menubar.is_dragging() {
+                            st.menubar.on_left_up(&mut st.settings);
                         }
                     }
                 }
             });
             return LRESULT(0);
         }
+        WM_DROPFILES => {
+            let files = extract_dropped_files(wp.0);
+            if !files.is_empty() {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            if hwnd == st.island.hwnd || hwnd == st.dock.hwnd {
+                                if !st.island.visible {
+                                    st.island.set_visible(true);
+                                }
+                                if st.island.on_files_dropped(&files, &mut st.settings) > 0 {
+                                    st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
+                                    st.island.ensure_topmost();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             track_leave(hwnd);
             let x = loword(lp.0 as usize) as f32;
             let y = hiword(lp.0 as usize) as f32;
+            let mut pending_drag: Option<(HWND, String)> = None;
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(st) = guard.as_mut() {
                         if hwnd == st.dock.hwnd {
                             if st.dock.on_mouse_move(x, y) {
-                                st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+                                st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
                             }
                         } else if hwnd == st.menubar.hwnd {
-                            if st.menubar.on_mouse_move(x, y) {
-                                st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
+                            if st.menubar.on_mouse_move(x, y, &mut st.settings) {
+                                st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
                             }
                         } else if hwnd == st.spotlight.hwnd {
                             if st.spotlight.on_mouse_move(x, y) {
@@ -752,21 +942,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             if st.island.on_mouse_move(x, y, &st.media_snap, &st.media, &mut st.settings) {
                                 st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
                             }
+                            if let Some(path) = st.island.take_pending_file_drag() {
+                                pending_drag = Some((st.island.hwnd, path));
+                            }
                         } else if hwnd == st.control_center.hwnd {
                             let (dirty, eff) = st.control_center.on_mouse_move(x, y, &mut st.settings);
                             if eff != SettingsSideEffect::None {
                                 apply_settings_side_effect(eff, st);
                             } else if dirty {
-                                st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                                st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
+                            }
+                        } else if hwnd == st.onboarding.hwnd {
+                            if st.onboarding.on_mouse_move(x, y) {
+                                st.onboarding.render(&mut st.gfx, &st.theme);
                             }
                         } else if st.widgets.owns_hwnd(hwnd) {
                             if let Some(k) = st.widgets.on_mouse_move(hwnd, x, y, &st.settings) {
-                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
                             }
                         }
                     }
                 }
             });
+            if let Some((drag_hwnd, drag_path)) = pending_drag {
+                let _ = start_file_drag_out(drag_hwnd, &drag_path);
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -774,9 +974,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(st) = guard.as_mut() {
                         if hwnd == st.dock.hwnd && st.dock.on_mouse_leave() {
-                            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+                            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
                         } else if hwnd == st.menubar.hwnd && st.menubar.on_mouse_leave() {
-                            st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
+                            st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
                         } else if hwnd == st.spotlight.hwnd && st.spotlight.on_mouse_leave() {
                             st.spotlight.render(&mut st.gfx, &st.settings, &st.theme);
                         } else if hwnd == st.color_picker.hwnd && st.color_picker.on_mouse_leave() {
@@ -784,10 +984,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         } else if hwnd == st.island.hwnd && st.island.on_mouse_leave() {
                             st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
                         } else if hwnd == st.control_center.hwnd && st.control_center.on_mouse_leave() {
-                            st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                            st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
+                        } else if hwnd == st.onboarding.hwnd && st.onboarding.on_mouse_leave() {
+                            st.onboarding.render(&mut st.gfx, &st.theme);
                         } else if st.widgets.owns_hwnd(hwnd) {
                             if let Some(k) = st.widgets.on_mouse_leave(hwnd) {
-                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
                             }
                         }
                     }
@@ -805,19 +1007,45 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             if st.island.on_left_down(x, y, &st.media_snap, &st.media, &mut st.settings, &st.open_wins) {
                                 st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
                             }
+                        } else if hwnd == st.menubar.hwnd {
+                            if st.menubar.on_left_down(x, y, &mut st.settings) {
+                                st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
+                            }
                         } else if hwnd == st.control_center.hwnd {
                             let (dirty, eff) = st.control_center.on_left_down(x, y, &mut st.settings);
                             if eff != SettingsSideEffect::None {
                                 apply_settings_side_effect(eff, st);
                             } else if dirty {
-                                st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                                st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
+                            }
+                        } else if hwnd == st.onboarding.hwnd {
+                            let (dirty, ev) = st.onboarding.on_left_down(x, y, &mut st.settings);
+                            match ev {
+                                OnboardingEvent::Completed { open_widget_gallery } => {
+                                    st.widgets.reset_all_layouts(&mut st.settings);
+                                    st.control_center.sync_backup_after_reload(&st.settings);
+                                    apply_settings_side_effect(SettingsSideEffect::SyncAll, st);
+                                    if open_widget_gallery {
+                                        st.control_center.open_tab(SettingsTab::Widgets, &st.settings);
+                                        st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
+                                    }
+                                }
+                                OnboardingEvent::None => {
+                                    if dirty {
+                                        st.onboarding.render(&mut st.gfx, &st.theme);
+                                    }
+                                }
                             }
                         } else if hwnd == st.color_picker.hwnd {
                             let (dirty, ev) = st.color_picker.on_left_down(x, y);
                             match ev {
                                 ColorPickerEvent::ApplyAccent(rgb) => {
-                                    st.settings.custom_accent = format_hex(rgb);
-                                    st.settings.save();
+                                    if st.control_center.visible {
+                                        st.control_center.apply_external_color(rgb, &mut st.settings);
+                                    } else {
+                                        st.settings.custom_accent = format_hex(rgb);
+                                        st.settings.save();
+                                    }
                                     apply_settings_side_effect(SettingsSideEffect::VisualOnly, st);
                                 }
                                 ColorPickerEvent::None => {
@@ -831,20 +1059,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 hwnd, x, y, &mut st.settings, &st.media_snap, &st.media, &st.weather, &st.open_wins,
                             );
                             if all {
-                                st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                                st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
                             } else if let Some(k) = one {
-                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
                             }
                             match ext {
                                 WidgetExternalEvent::OpenTodoEditor(date_key) => {
-                                    st.control_center.open_todo_for_date(date_key);
-                                    st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                                    st.control_center.open_todo_for_date(date_key, &st.settings);
+                                    st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
                                 }
                                 WidgetExternalEvent::OpenSpotlight => {
                                     st.spotlight.toggle(SpotlightMode::Search);
                                     if st.spotlight.visible {
                                         st.spotlight.render(&mut st.gfx, &st.settings, &st.theme);
                                     }
+                                }
+                                WidgetExternalEvent::RefreshPeripherals => {
+                                    st.peripherals.set_enabled(st.settings.peripheral_battery_active());
+                                    st.peripherals.refresh_now();
                                 }
                                 WidgetExternalEvent::None => {}
                             }
@@ -863,14 +1095,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         if hwnd == st.dock.hwnd {
                             match st.dock.on_left_click(x, y, &st.settings, &st.open_wins) {
                                 DockClickEvent::OpenVMenu => {
-                                    st.control_center.toggle();
-                                    if st.control_center.visible {
-                                        st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                                    if st.control_center.toggle(&mut st.settings) {
+                                        apply_settings_side_effect(SettingsSideEffect::SyncAll, st);
+                                    } else if st.control_center.visible {
+                                        st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
                                     }
                                 }
                                 DockClickEvent::OpenDockModules => {
-                                    st.control_center.open_tab(SettingsTab::DockTaskbar);
-                                    st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                                    st.control_center.open_tab(SettingsTab::DockTaskbar, &st.settings);
+                                    st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
                                 }
                                 DockClickEvent::OpenSpotlightApps => {
                                     st.spotlight.toggle(SpotlightMode::Apps);
@@ -892,19 +1125,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                     };
                                     st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
                                 }
+                                DockClickEvent::RefreshPeripherals => {
+                                    st.peripherals.set_enabled(st.settings.peripheral_battery_active());
+                                    st.peripherals.refresh_now();
+                                }
+                                DockClickEvent::Redraw => {
+                                    st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
+                                }
+                                DockClickEvent::QuitApp => {
+                                    handle_command(CMD_QUIT, st);
+                                }
                                 DockClickEvent::None => {}
                             }
                         } else if hwnd == st.menubar.hwnd {
-                            let (dirty, ev) = st.menubar.on_left_click(x, y);
+                            let (dirty, ev) = st.menubar.on_left_click(x, y, st.own_pid, &mut st.settings);
                             if dirty {
-                                st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
+                                st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
                             }
                             match ev {
                                 MenuBarEvent::None => {}
                                 MenuBarEvent::OpenControlCenter => {
-                                    st.control_center.toggle();
-                                    if st.control_center.visible {
-                                        st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                                    if st.control_center.toggle(&mut st.settings) {
+                                        apply_settings_side_effect(SettingsSideEffect::SyncAll, st);
+                                    } else if st.control_center.visible {
+                                        st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
                                     }
                                 }
                                 MenuBarEvent::OpenColorPicker => {
@@ -932,6 +1176,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 MenuBarEvent::WindowMinimize(h) => minimize_window(h),
                                 MenuBarEvent::WindowMaximize(h) => toggle_maximize_window(h),
                                 MenuBarEvent::WindowClose(h) => close_window(h),
+                                MenuBarEvent::TriggerTrayItem(idx) => {
+                                    if let Some(item) = st.menubar.tray_item(idx).cloned() {
+                                        trigger_tray_item(&item, &st.open_wins);
+                                    }
+                                }
+                                MenuBarEvent::OpenQuickSettings => {
+                                    let qs = TrayAppItem {
+                                        name: "Quick Settings".into(),
+                                        exe_path: String::new(),
+                                        icon_png: Vec::new(),
+                                        proc_low: String::new(),
+                                        kind: TrayItemKind::QuickSettings,
+                                    };
+                                    trigger_tray_item(&qs, &st.open_wins);
+                                }
+                                MenuBarEvent::MediaPrev => st.media.prev_track(),
+                                MenuBarEvent::MediaPlayPause => st.media.toggle_play_pause(),
+                                MenuBarEvent::MediaNext => st.media.next_track(),
+                                MenuBarEvent::RefreshPeripherals => {
+                                    st.peripherals.set_enabled(st.settings.peripheral_battery_active());
+                                    st.peripherals.refresh_now();
+                                }
                                 MenuBarEvent::ReloadSettings => handle_command(CMD_RELOAD_SETTINGS, st),
                                 MenuBarEvent::QuitApp => handle_command(CMD_QUIT, st),
                             }
@@ -944,12 +1210,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
                             }
                         } else if hwnd == st.control_center.hwnd {
-                            st.control_center.on_left_up(&st.settings);
+                            let (dirty, eff) = st.control_center.on_left_up(&mut st.settings);
+                            if eff != SettingsSideEffect::None {
+                                apply_settings_side_effect(eff, st);
+                            } else if dirty {
+                                st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
+                            }
+                        } else if hwnd == st.onboarding.hwnd {
+                            st.onboarding.on_left_up();
                         } else if hwnd == st.color_picker.hwnd {
                             st.color_picker.on_left_up();
                         } else if st.widgets.owns_hwnd(hwnd) {
                             if let Some(k) = st.widgets.on_left_up(&mut st.settings) {
-                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                                st.widgets.render_kind(k, &mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
                             }
                         }
                     }
@@ -963,12 +1236,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(st) = guard.as_mut() {
-                        if hwnd == st.island.hwnd && st.island.on_mouse_wheel(x, delta, &st.media_snap) {
+                        if hwnd == st.dock.hwnd && st.dock.on_mouse_wheel(delta) {
+                            st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
+                        } else if hwnd == st.island.hwnd && st.island.on_mouse_wheel(x, delta, &st.media_snap, &st.settings) {
                             st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
                         } else if hwnd == st.spotlight.hwnd && st.spotlight.on_mouse_wheel(delta) {
                             st.spotlight.render(&mut st.gfx, &st.settings, &st.theme);
-                        } else if hwnd == st.control_center.hwnd && st.control_center.on_mouse_wheel(delta) {
-                            st.control_center.render(&mut st.gfx, &st.settings, &st.theme);
+                        } else if hwnd == st.control_center.hwnd && st.control_center.on_mouse_wheel(x, delta) {
+                            st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
                         }
                     }
                 }
@@ -976,6 +1251,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
+            let x = loword(lp.0 as usize) as f32;
+            let y = hiword(lp.0 as usize) as f32;
+            let tray_hit = APP.with(|cell| {
+                cell.try_borrow().ok().and_then(|g| {
+                    g.as_ref().and_then(|st| {
+                        if hwnd == st.menubar.hwnd {
+                            st.menubar.tray_item_at(x, y)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+            if let Some(item) = tray_hit {
+                open_tray_item_context_menu_safe(item);
+                return LRESULT(0);
+            }
             let wk = APP.with(|cell| {
                 cell.try_borrow()
                     .ok()
@@ -996,9 +1288,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             TIMER_ANIM => {
                                 st.anim_tick = st.anim_tick.wrapping_add(1);
                                 let anim = st.settings.ui_animations;
+                                let mut dock_mon_changed = false;
                                 if st.anim_tick % 2 == 0 {
-                                    st.dock.update_dodge(&st.settings, st.own_pid);
+                                    if st.dock.update_active_monitor(&st.settings) {
+                                        dock_mon_changed = true;
+                                    } else {
+                                        st.dock.update_dodge(&st.settings, st.own_pid);
+                                    }
+                                    st.menubar.update_dodge(st.own_pid);
                                 }
+                                st.menubar.step_animation(anim);
                                 if st.anim_tick % 8 == 0 && st.settings.auto_hide_fullscreen {
                                     st.snap.fullscreen = is_foreground_fullscreen(st.own_pid);
                                     let cap = st.capture.detect(st.own_pid);
@@ -1013,8 +1312,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                         st.widgets.sync_visibility(&st.settings, full_sup);
                                     }
                                 }
-                                if st.dock.step_animation(anim) {
-                                    st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+                                if dock_mon_changed || st.dock.step_animation(anim) {
+                                    st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
                                 }
                                 if st.color_picker.visible && st.color_picker.tick() {
                                     st.color_picker.render(&mut st.gfx, &st.settings, &st.theme);
@@ -1043,7 +1342,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 }
                                 let (fg_name, fg_hwnd) = active_foreground_app_info(st.own_pid);
                                 if st.menubar.set_active_app(fg_name, fg_hwnd) {
-                                    st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
+                                    st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
                                     st.island.ensure_topmost();
                                 }
                                 st.media_snap = st.media.snapshot();
@@ -1051,7 +1350,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                     && st.settings.dock_show_media
                                     && st.media_snap.selected.is_some();
                                 if dock_media_tick {
-                                    st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
+                                    st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
                                 }
                                 if !st.island.is_animating() {
                                     st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
@@ -1061,20 +1360,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 st.tick_count += 1;
                                 st.snap = st.monitor.capture();
                                 st.weather_snap = st.weather.snapshot();
+                                let prev_cal_status = st.cal_snap.status.clone();
+                                st.cal_snap = st.calendar.snapshot();
+                                st.periph_snap = st.peripherals.snapshot();
                                 st.open_wins = list_open_taskbar_windows(st.own_pid);
                                 st.running_procs = list_running_process_names();
-                                st.taskbar_guard.sync(
-                                    st.settings.show_dock,
-                                    st.settings.dock_auto_hide_win_taskbar,
-                                    st.settings.dock_replace_win_taskbar,
-                                );
-                                st.island.refresh_mixer_if_open();
-                                st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap);
-                                st.island.ensure_topmost();
-                                st.widgets.sync_visibility(&st.settings, st.suppressed_full);
-                                st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.open_wins, &st.running_procs);
-                                st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
-                                st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap);
+                                if !st.onboarding.visible {
+                                    st.taskbar_guard.sync(
+                                        st.settings.show_dock,
+                                        st.settings.dock_auto_hide_win_taskbar,
+                                        st.settings.dock_replace_win_taskbar,
+                                    );
+                                    st.island.refresh_mixer_if_open();
+                                    st.menubar.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.periph_snap);
+                                    st.island.ensure_topmost();
+                                    st.widgets.sync_visibility(&st.settings, st.suppressed_full);
+                                    st.dock.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.open_wins, &st.running_procs);
+                                    st.island.render(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap);
+                                    st.widgets.render_all(&mut st.gfx, &st.settings, &st.theme, &st.snap, &st.media_snap, &st.weather_snap, &st.periph_snap, &st.cal_snap);
+                                    if st.control_center.visible && st.cal_snap.status != prev_cal_status {
+                                        st.control_center.render(&mut st.gfx, &st.settings, &st.theme, &st.cal_snap.status);
+                                    }
+                                }
                                 if st.tick_count % 90 == 0 {
                                     trim_working_set();
                                 }
@@ -1172,7 +1479,7 @@ fn main() {
     }));
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     let cls = to_wide("VesperRSOverlayWnd");
@@ -1192,10 +1499,14 @@ fn main() {
     let dock_hwnd = create_overlay_window(&cls, "Vesper-RS Dock", true, false).expect("dock hwnd");
     let menubar_hwnd = create_overlay_window(&cls, "Vesper-RS MenuBar", true, false).expect("menubar hwnd");
     let island_hwnd = create_overlay_window(&cls, "Vesper-RS Island", true, false).expect("island hwnd");
+    enable_file_drop(dock_hwnd);
+    enable_file_drop(island_hwnd);
     let spotlight_hwnd = create_overlay_window(&cls, "Vesper-RS Spotlight", true, true).expect("spotlight hwnd");
     let cp_hwnd = create_overlay_window(&cls, "Vesper-RS Color Picker", true, true).expect("color picker hwnd");
     let cc_hwnd = create_overlay_window(&cls, "Vesper-RS Control Center", true, true).expect("control center hwnd");
+    let wiz_hwnd = create_overlay_window(&cls, "Vesper-RS Setup Wizard", true, true).expect("wizard hwnd");
 
+    let is_first_run = !config::settings_path().is_file();
     let settings = Settings::load();
     let theme = Theme::from_settings(&settings);
     let gfx = GfxEngine::new().expect("Direct2D init");
@@ -1211,28 +1522,49 @@ fn main() {
         settings.weather_lon,
     );
     let weather_snap = weather.snapshot();
+    let calendar = ExternalCalendarService::start(
+        settings.ext_cal_enabled,
+        settings.ext_cal_name.clone(),
+        settings.ext_cal_source.clone(),
+    );
+    let cal_snap = calendar.snapshot();
+    let peripherals = PeripheralBatteryService::start(settings.peripheral_battery_active());
+    let periph_snap = peripherals.snapshot();
     let open_wins = list_open_taskbar_windows(own_pid);
     let running_procs = list_running_process_names();
 
     let taskbar_guard = TaskbarGuard::init();
-    taskbar_guard.sync(
-        settings.show_dock,
-        settings.dock_auto_hide_win_taskbar,
-        settings.dock_replace_win_taskbar,
-    );
+    if !is_first_run {
+        taskbar_guard.sync(
+            settings.show_dock,
+            settings.dock_auto_hide_win_taskbar,
+            settings.dock_replace_win_taskbar,
+        );
+    }
 
     let mut dock = FloatingDock::new(dock_hwnd);
-    let mut menubar = TopMenuBar::new(menubar_hwnd, settings.show_menubar);
+    let mut menubar = TopMenuBar::new(menubar_hwnd, false);
     let mut island = DynamicIsland::new(island_hwnd, &settings);
     let spotlight = SpotlightOverlay::new(spotlight_hwnd);
     let color_picker = ColorPickerOverlay::new(cp_hwnd);
-    let widgets = WidgetManager::new(&settings, |title| {
+    let mut widgets = WidgetManager::new(&settings, |title| {
         create_overlay_window(&cls, title, settings.widgets_topmost, false).ok()
     });
     let control_center = ControlCenter::new(cc_hwnd);
-    menubar.set_visible(settings.show_menubar);
-    dock.set_visible(settings.show_dock);
-    island.set_visible(settings.show_island);
+    let mut onboarding = OnboardingWizard::new(wiz_hwnd);
+    if is_first_run {
+        menubar.set_appbar_enabled(false);
+        menubar.set_visible(false);
+        dock.set_visible(false);
+        island.set_visible(false);
+        widgets.sync_visibility(&settings, true);
+        onboarding.open(&settings);
+    } else {
+        menubar.set_appbar_enabled(settings.show_menubar);
+        menubar.set_visible(settings.show_menubar);
+        dock.set_visible(settings.show_dock);
+        island.set_visible(settings.show_island);
+    }
 
     let mut state = AppState {
         own_pid,
@@ -1246,28 +1578,38 @@ fn main() {
         color_picker,
         widgets,
         control_center,
+        onboarding,
         monitor,
         media,
         weather,
+        calendar,
+        peripherals,
         capture: CaptureDetector::new(),
         taskbar_guard,
         snap,
         media_snap,
         weather_snap,
+        cal_snap,
+        periph_snap,
         open_wins,
         running_procs,
         host_hwnd,
         context_widget: None,
+        context_tray_item: None,
         anim_tick: 0,
         tick_count: 0,
         suppressed_full: false,
         suppressed_topbar: false,
     };
-    state.menubar.render(&mut state.gfx, &state.settings, &state.theme, &state.snap);
-    state.dock.render(&mut state.gfx, &state.settings, &state.theme, &state.snap, &state.media_snap, &state.weather_snap, &state.open_wins, &state.running_procs);
-    state.island.render(&mut state.gfx, &state.settings, &state.theme, &state.snap, &state.media_snap);
-    state.widgets.render_all(&mut state.gfx, &state.settings, &state.theme, &state.snap, &state.media_snap, &state.weather_snap);
-    state.island.ensure_topmost();
+    if is_first_run {
+        state.onboarding.render(&mut state.gfx, &state.theme);
+    } else {
+        state.menubar.render(&mut state.gfx, &state.settings, &state.theme, &state.snap, &state.media_snap, &state.periph_snap);
+        state.dock.render(&mut state.gfx, &state.settings, &state.theme, &state.snap, &state.media_snap, &state.weather_snap, &state.periph_snap, &state.open_wins, &state.running_procs);
+        state.island.render(&mut state.gfx, &state.settings, &state.theme, &state.snap, &state.media_snap);
+        state.widgets.render_all(&mut state.gfx, &state.settings, &state.theme, &state.snap, &state.media_snap, &state.weather_snap, &state.periph_snap, &state.cal_snap);
+        state.island.ensure_topmost();
+    }
 
     APP.with(|cell| *cell.borrow_mut() = Some(state));
     add_tray_icon(host_hwnd);
@@ -1294,7 +1636,7 @@ fn main() {
     APP.with(|cell| *cell.borrow_mut() = None);
     TaskbarGuard::restore_now();
     unsafe {
-        CoUninitialize();
+        OleUninitialize();
         let _ = CloseHandle(mutex);
     }
 }

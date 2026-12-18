@@ -1,13 +1,7 @@
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-python/
-runtime/
+/target/
+*.old.*.exe
 *.lnk
 *.log
+*.zip
 .DS_Store
 Thumbs.db
-Vesper-RS/target/
-*.old.*.exe

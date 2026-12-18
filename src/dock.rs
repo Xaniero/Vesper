@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::f32::consts::PI;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
@@ -13,10 +13,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{DockAppEntry, Rgb, Settings, SurfaceStyle, Theme};
 use crate::media::MediaSnapshot;
+use crate::peripherals::{DeviceKind, PeripheralSnapshot};
 use crate::platform::{
     cursor_pos, indonesian_day_name, indonesian_month_short, is_foreground_overlapping_rect,
-    launch_local_exe, local_datetime, open_explorer, open_url_default, primary_monitor_rect,
-    raise_topmost, toggle_or_focus_window, OpenWindow, SystemSnapshot,
+    launch_local_exe, local_datetime, monitor_rect_at_point, monitor_work_area_at_point,
+    open_explorer, open_url_with_browser, primary_monitor_rect, raise_topmost,
+    toggle_or_focus_window, OpenWindow, SystemSnapshot,
 };
 use crate::render::{color_f, rgba_u8, DecodedImage, GfxEngine, LayeredSurface, TextAlign};
 use crate::weather::WeatherSnapshot;
@@ -35,6 +37,9 @@ pub enum DockClickEvent {
     MediaPlayPause,
     MediaNext,
     ToggleIslandMedia,
+    RefreshPeripherals,
+    Redraw,
+    QuitApp,
 }
 
 #[derive(Clone)]
@@ -42,6 +47,7 @@ enum HitAction {
     Explorer,
     PinnedApp(usize),
     RunningWin(isize),
+    ScrollApps(i32),
     OpenVMenu,
     OpenDockModules,
     OpenSpotlightApps,
@@ -50,6 +56,8 @@ enum HitAction {
     MediaPlayPause,
     MediaNext,
     ToggleIslandMedia,
+    RefreshPeripherals,
+    QuitApp,
 }
 
 #[derive(Clone)]
@@ -64,9 +72,13 @@ enum IconKind {
     AppsGrid,
     Explorer,
     Pinned(usize),
+    ScrollLeft(usize),
     Running(usize),
+    ScrollRight(usize),
+    BatteryHub,
     Lock,
     Modules,
+    Power,
 }
 
 struct DockIconItem {
@@ -86,16 +98,26 @@ pub struct FloatingDock {
     mag_focus_x: f32,
     icon_band_x0: f32,
     icon_band_x1: f32,
+    running_order: Vec<isize>,
+    running_scroll: usize,
+    running_max_scroll: usize,
     cover_key: String,
     cover_img: Option<DecodedImage>,
     pub visible: bool,
     pub dodged: bool,
     dodge_y_offset: f32,
     target_dodge_y: f32,
+    active_monitor: RECT,
+    edge_dwell_mon: Option<RECT>,
+    edge_dwell_since: Option<Instant>,
     last_w: i32,
     last_h: i32,
     last_x: i32,
     last_y: i32,
+}
+
+fn rect_eq(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 }
 
 impl FloatingDock {
@@ -111,17 +133,82 @@ impl FloatingDock {
             mag_focus_x: 0.0,
             icon_band_x0: 0.0,
             icon_band_x1: 0.0,
+            running_order: Vec::new(),
+            running_scroll: 0,
+            running_max_scroll: 0,
             cover_key: String::new(),
             cover_img: None,
             visible: true,
             dodged: false,
             dodge_y_offset: 0.0,
             target_dodge_y: 0.0,
+            active_monitor: primary_monitor_rect(),
+            edge_dwell_mon: None,
+            edge_dwell_since: None,
             last_w: 840,
             last_h: 54 + TOP_HEADROOM,
             last_x: 0,
             last_y: 0,
         }
+    }
+
+    fn target_monitor_rect(&mut self, settings: &Settings) -> RECT {
+        if !settings.dock_follow_cursor {
+            self.active_monitor = primary_monitor_rect();
+            return self.active_monitor;
+        }
+        let cx = (self.active_monitor.left + self.active_monitor.right) / 2;
+        let cy = (self.active_monitor.top + self.active_monitor.bottom) / 2;
+        let live = monitor_rect_at_point(cx, cy);
+        if !rect_eq(live, self.active_monitor) {
+            self.active_monitor = primary_monitor_rect();
+        }
+        self.active_monitor
+    }
+
+    pub fn update_active_monitor(&mut self, settings: &Settings) -> bool {
+        if !self.visible {
+            return false;
+        }
+        if !settings.dock_follow_cursor {
+            self.edge_dwell_mon = None;
+            self.edge_dwell_since = None;
+            let prim = primary_monitor_rect();
+            if !rect_eq(self.active_monitor, prim) {
+                self.active_monitor = prim;
+                return true;
+            }
+            return false;
+        }
+        let pt = cursor_pos();
+        let cur_mon = monitor_rect_at_point(pt.x, pt.y);
+        if rect_eq(cur_mon, self.active_monitor) {
+            self.edge_dwell_mon = None;
+            self.edge_dwell_since = None;
+            return false;
+        }
+        if pt.y >= cur_mon.bottom - 6 {
+            if self.edge_dwell_mon.map_or(false, |m| rect_eq(m, cur_mon)) {
+                if self.edge_dwell_since.map_or(false, |t| t.elapsed() >= Duration::from_millis(160)) {
+                    self.active_monitor = cur_mon;
+                    self.edge_dwell_mon = None;
+                    self.edge_dwell_since = None;
+                    self.dodged = false;
+                    self.target_dodge_y = 0.0;
+                    self.dodge_y_offset = if settings.ui_animations { 26.0 } else { 0.0 };
+                    self.hover_idx = None;
+                    self.mouse_in_icons = false;
+                    return true;
+                }
+            } else {
+                self.edge_dwell_mon = Some(cur_mon);
+                self.edge_dwell_since = Some(Instant::now());
+            }
+        } else {
+            self.edge_dwell_mon = None;
+            self.edge_dwell_since = None;
+        }
+        false
     }
 
     pub fn set_visible(&mut self, vis: bool) {
@@ -149,7 +236,7 @@ impl FloatingDock {
             }
             return false;
         }
-        let mon = primary_monitor_rect();
+        let mon = self.target_monitor_rect(settings);
         let pt = cursor_pos();
         let bar_top = self.last_y + TOP_HEADROOM;
         let bar_h = (self.last_h - TOP_HEADROOM).max(40);
@@ -288,33 +375,60 @@ impl FloatingDock {
         dirty
     }
 
-    pub fn on_left_click(&self, x: f32, y: f32, settings: &Settings, open_wins: &[OpenWindow]) -> DockClickEvent {
-        for z in &self.hit_zones {
-            if x >= z.rect.left && x <= z.rect.right && y >= z.rect.top && y <= z.rect.bottom {
-                match &z.action {
-                    HitAction::Explorer => {
-                        open_explorer();
-                        return DockClickEvent::None;
-                    }
-                    HitAction::PinnedApp(idx) => {
-                        if let Some(app) = settings.dock_apps.get(*idx) {
-                            launch_or_focus_entry(app, open_wins);
-                        }
-                        return DockClickEvent::None;
-                    }
-                    HitAction::RunningWin(hwnd) => {
-                        toggle_or_focus_window(*hwnd);
-                        return DockClickEvent::None;
-                    }
-                    HitAction::OpenVMenu => return DockClickEvent::OpenVMenu,
-                    HitAction::OpenDockModules => return DockClickEvent::OpenDockModules,
-                    HitAction::OpenSpotlightApps => return DockClickEvent::OpenSpotlightApps,
-                    HitAction::ToggleWidgetLock => return DockClickEvent::ToggleWidgetLock,
-                    HitAction::MediaPrev => return DockClickEvent::MediaPrev,
-                    HitAction::MediaPlayPause => return DockClickEvent::MediaPlayPause,
-                    HitAction::MediaNext => return DockClickEvent::MediaNext,
-                    HitAction::ToggleIslandMedia => return DockClickEvent::ToggleIslandMedia,
+    pub fn on_mouse_wheel(&mut self, delta: i16) -> bool {
+        if self.running_max_scroll == 0 {
+            return false;
+        }
+        let step: i32 = if delta > 0 { -2 } else { 2 };
+        let next = ((self.running_scroll as i32) + step).clamp(0, self.running_max_scroll as i32) as usize;
+        if next != self.running_scroll {
+            self.running_scroll = next;
+            return true;
+        }
+        false
+    }
+
+    pub fn on_left_click(&mut self, x: f32, y: f32, settings: &Settings, open_wins: &[OpenWindow]) -> DockClickEvent {
+        let hit_action = self
+            .hit_zones
+            .iter()
+            .find(|z| x >= z.rect.left && x <= z.rect.right && y >= z.rect.top && y <= z.rect.bottom)
+            .map(|z| z.action.clone());
+        if let Some(action) = hit_action {
+            match action {
+                HitAction::Explorer => {
+                    open_explorer();
+                    return DockClickEvent::None;
                 }
+                HitAction::PinnedApp(idx) => {
+                    if let Some(app) = settings.dock_apps.get(idx) {
+                        launch_or_focus_entry(app, open_wins, &settings.preferred_browser_path);
+                    }
+                    return DockClickEvent::None;
+                }
+                HitAction::RunningWin(hwnd) => {
+                    toggle_or_focus_window(hwnd);
+                    return DockClickEvent::None;
+                }
+                HitAction::ScrollApps(delta) => {
+                    let next = ((self.running_scroll as i32) + delta)
+                        .clamp(0, self.running_max_scroll as i32) as usize;
+                    if next != self.running_scroll {
+                        self.running_scroll = next;
+                        return DockClickEvent::Redraw;
+                    }
+                    return DockClickEvent::None;
+                }
+                HitAction::OpenVMenu => return DockClickEvent::OpenVMenu,
+                HitAction::OpenDockModules => return DockClickEvent::OpenDockModules,
+                HitAction::OpenSpotlightApps => return DockClickEvent::OpenSpotlightApps,
+                HitAction::ToggleWidgetLock => return DockClickEvent::ToggleWidgetLock,
+                HitAction::MediaPrev => return DockClickEvent::MediaPrev,
+                HitAction::MediaPlayPause => return DockClickEvent::MediaPlayPause,
+                HitAction::MediaNext => return DockClickEvent::MediaNext,
+                HitAction::ToggleIslandMedia => return DockClickEvent::ToggleIslandMedia,
+                HitAction::RefreshPeripherals => return DockClickEvent::RefreshPeripherals,
+                HitAction::QuitApp => return DockClickEvent::QuitApp,
             }
         }
         DockClickEvent::None
@@ -329,6 +443,7 @@ impl FloatingDock {
         snap: &SystemSnapshot,
         media: &MediaSnapshot,
         weather: &WeatherSnapshot,
+        periph: &PeripheralSnapshot,
         open_wins: &[OpenWindow],
         running_procs: &HashSet<String>,
     ) {
@@ -350,16 +465,28 @@ impl FloatingDock {
             self.cover_img = None;
         }
 
-        let mon = primary_monitor_rect();
-        let mon_w = (mon.right - mon.left).max(640);
-        let h = settings.dock_height_px.clamp(46, 78);
-        let pad_bottom = if settings.dock_overlay_taskbar { 4 } else { 10 };
+        let mon = self.target_monitor_rect(settings);
+        let work = monitor_work_area_at_point((mon.left + mon.right) / 2, (mon.top + mon.bottom) / 2);
+        let anchor_rect = if settings.dock_replace_win_taskbar || settings.dock_auto_hide_win_taskbar {
+            mon
+        } else {
+            work
+        };
+        let mon_w = (anchor_rect.right - anchor_rect.left).max(640);
+        let h = settings.dock_height_px.clamp(44, 78);
+        let pad_bottom = settings.dock_bottom_margin.clamp(0, 28);
 
+        let pinned_paths: HashSet<String> = settings
+            .dock_apps
+            .iter()
+            .filter(|a| !a.path.is_empty())
+            .map(|a| a.path.to_lowercase())
+            .collect();
         let pinned_procs: HashSet<String> = settings
             .dock_apps
             .iter()
             .filter_map(|a| {
-                if a.path.is_empty() {
+                if a.path.is_empty() || a.path.to_lowercase().starts_with("shell:") {
                     None
                 } else {
                     Path::new(&a.path)
@@ -370,18 +497,34 @@ impl FloatingDock {
             })
             .collect();
 
+        // Maintain stable insertion order for running apps so Dock icons NEVER shuffle on focus change!
         let unpinned_all: Vec<&OpenWindow> = if settings.dock_show_running_apps {
-            open_wins
+            let unpinned_map: Vec<&OpenWindow> = open_wins
                 .iter()
-                .filter(|w| !pinned_procs.contains(&w.proc_name.to_lowercase()))
-                .take(6)
+                .filter(|w| {
+                    !pinned_procs.contains(&w.proc_name.to_lowercase())
+                        && !pinned_paths.contains(&w.exe_path.to_lowercase())
+                })
+                .collect();
+            let alive_hwnds: HashSet<isize> = unpinned_map.iter().map(|w| w.hwnd).collect();
+            self.running_order.retain(|h| alive_hwnds.contains(h));
+            for w in &unpinned_map {
+                if !self.running_order.contains(&w.hwnd) {
+                    self.running_order.push(w.hwnd);
+                }
+            }
+            self.running_order
+                .iter()
+                .filter_map(|h| unpinned_map.iter().copied().find(|w| w.hwnd == *h))
+                .take(24)
                 .collect()
         } else {
+            self.running_order.clear();
             Vec::new()
         };
 
-        let icon_slot = (h - 10).clamp(34, 48) as f32;
-        let slot_gap = 6.0f32;
+        let icon_slot = (h - 10).clamp(32, 48) as f32;
+        let slot_gap = settings.dock_icon_gap.clamp(2, 14) as f32;
         let style = settings.dock_style.as_str();
         let is_modular = style == "modular";
         let is_capsule = style == "capsule";
@@ -389,29 +532,38 @@ impl FloatingDock {
         let widgets_locked = settings.widgets_locked || settings.widget_layout_mode == "locked";
 
         let mut mod_clock = is_modular && settings.dock_show_clock;
-        let mod_media = is_modular && settings.dock_show_media && media.selected.is_some();
+        // Keep media slot stable when enabled so Dock never violently jumps width between tracks
+        let mod_media = is_modular && settings.dock_show_media;
         let mut mod_weather = is_modular && settings.dock_show_weather;
         let mod_ring = is_modular && settings.dock_show_battery_ring;
+        let mod_bhub = is_modular && settings.dock_show_battery_hub;
 
         let clock_w = if mod_clock { 68.0f32 } else { 0.0 };
         let media_w = if mod_media { 202.0f32 } else { 0.0 };
         let mut weather_w = if mod_weather { 96.0f32 } else { 0.0 };
         let ring_w = if mod_ring { 44.0f32 } else { 0.0 };
+        let bhub_w = if mod_bhub {
+            if periph.devices.len() >= 2 { 104.0f32 } else { 64.0f32 }
+        } else {
+            0.0
+        };
+        let bhub_tip = format_periph_tooltip(periph);
 
-        let mut unpinned = unpinned_all;
-
-        let build_icon_items = |unpin: &[&OpenWindow]| -> Vec<DockIconItem> {
+        let total_running = unpinned_all.len();
+        let build_icon_items = |unpin_slice: &[&OpenWindow], left_hidden: usize, right_hidden: usize| -> Vec<DockIconItem> {
             let mut items = Vec::new();
             items.push(DockIconItem {
                 kind: IconKind::Vesper,
                 tooltip: "Vesper Control Center".to_string(),
                 sep_before: false,
             });
-            items.push(DockIconItem {
-                kind: IconKind::AppsGrid,
-                tooltip: "Aplikasi & Spotlight".to_string(),
-                sep_before: false,
-            });
+            if settings.dock_show_apps_btn {
+                items.push(DockIconItem {
+                    kind: IconKind::AppsGrid,
+                    tooltip: "Aplikasi & Spotlight".to_string(),
+                    sep_before: false,
+                });
+            }
             if (is_modular || is_capsule) && settings.dock_show_explorer {
                 items.push(DockIconItem {
                     kind: IconKind::Explorer,
@@ -426,7 +578,16 @@ impl FloatingDock {
                     sep_before: false,
                 });
             }
-            for (i, w) in unpin.iter().enumerate() {
+            let mut started_running = false;
+            if left_hidden > 0 {
+                items.push(DockIconItem {
+                    kind: IconKind::ScrollLeft(left_hidden),
+                    tooltip: format!("Geser kiri ({left_hidden} aplikasi) - atau scroll mouse"),
+                    sep_before: true,
+                });
+                started_running = true;
+            }
+            for (i, w) in unpin_slice.iter().enumerate() {
                 let lbl: String = if w.title.is_empty() {
                     w.proc_name.clone()
                 } else {
@@ -435,20 +596,46 @@ impl FloatingDock {
                 items.push(DockIconItem {
                     kind: IconKind::Running(i),
                     tooltip: lbl,
-                    sep_before: i == 0,
+                    sep_before: !started_running && i == 0,
+                });
+            }
+            if right_hidden > 0 {
+                items.push(DockIconItem {
+                    kind: IconKind::ScrollRight(right_hidden),
+                    tooltip: format!("Geser kanan (+{right_hidden} aplikasi lainnya) - atau scroll mouse"),
+                    sep_before: false,
                 });
             }
             if is_modular || is_capsule {
-                items.push(DockIconItem {
-                    kind: IconKind::Lock,
-                    tooltip: if widgets_locked { "Buka Kunci Widget".to_string() } else { "Kunci Widget".to_string() },
-                    sep_before: true,
-                });
+                let mut added_sep = false;
+                if is_capsule && settings.dock_show_battery_hub {
+                    items.push(DockIconItem {
+                        kind: IconKind::BatteryHub,
+                        tooltip: bhub_tip.clone(),
+                        sep_before: true,
+                    });
+                    added_sep = true;
+                }
+                if settings.dock_show_lock_btn {
+                    items.push(DockIconItem {
+                        kind: IconKind::Lock,
+                        tooltip: if widgets_locked { "Buka Kunci Widget".to_string() } else { "Kunci Widget".to_string() },
+                        sep_before: !added_sep,
+                    });
+                    added_sep = true;
+                }
                 items.push(DockIconItem {
                     kind: IconKind::Modules,
                     tooltip: "Atur Modul Dock".to_string(),
-                    sep_before: false,
+                    sep_before: !added_sep,
                 });
+                if settings.dock_show_power_btn {
+                    items.push(DockIconItem {
+                        kind: IconKind::Power,
+                        tooltip: "Matikan Vesper".to_string(),
+                        sep_before: false,
+                    });
+                }
             }
             items
         };
@@ -458,43 +645,41 @@ impl FloatingDock {
             (items.len() as f32) * (icon_slot + slot_gap) - slot_gap + seps * 12.0
         };
 
-        let mut items = build_icon_items(&unpinned);
-        let max_bar_w = (mon_w - 24 - SIDE_PAD * 2).max(480) as f32;
+        let max_bar_w = (mon_w - 20 - SIDE_PAD * 2).max(460) as f32;
+        let calc_mod_w = |cw: f32, mw: f32, ww: f32, rw: f32, bw: f32| -> f32 {
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for v in [cw, mw, ww, rw, bw] {
+                if v > 0.0 {
+                    sum += v;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                sum + ((cnt - 1) as f32) * 6.0 + 14.0
+            } else {
+                0.0
+            }
+        };
+
+        let base_fixed_items = build_icon_items(&[], 0, 0);
+        let base_fixed_w = calc_icons_w(&base_fixed_items);
+        let slot_stride = icon_slot + slot_gap;
 
         if is_modular {
-            let calc_mod_w = |cw: f32, mw: f32, ww: f32, rw: f32| -> f32 {
-                let mut sum = 0.0f32;
-                let mut cnt = 0usize;
-                for v in [cw, mw, ww, rw] {
-                    if v > 0.0 {
-                        sum += v;
-                        cnt += 1;
-                    }
-                }
-                if cnt > 0 {
-                    sum + ((cnt - 1) as f32) * 6.0 + 14.0
-                } else {
-                    0.0
-                }
-            };
-            while calc_mod_w(clock_w, media_w, weather_w, ring_w) + calc_icons_w(&items) + 28.0 > max_bar_w {
-                if unpinned.len() > 2 {
-                    unpinned.pop();
-                    items = build_icon_items(&unpinned);
-                } else if mod_weather {
-                    mod_weather = false;
-                    weather_w = 0.0;
-                } else if mod_clock {
-                    mod_clock = false;
-                    break;
-                } else {
-                    break;
-                }
+            let need_min_apps = total_running.min(4) as f32 * slot_stride + if total_running > 0 { 12.0 } else { 0.0 };
+            let cur_cw = if mod_clock { clock_w } else { 0.0 };
+            if calc_mod_w(cur_cw, media_w, weather_w, ring_w, bhub_w) + base_fixed_w + need_min_apps + 28.0 > max_bar_w && mod_weather {
+                mod_weather = false;
+                weather_w = 0.0;
+            }
+            if calc_mod_w(if mod_clock { clock_w } else { 0.0 }, media_w, weather_w, ring_w, bhub_w) + base_fixed_w + need_min_apps + 28.0 > max_bar_w && mod_clock {
+                mod_clock = false;
             }
         }
 
         let eff_clock_w = if mod_clock { clock_w } else { 0.0 };
-        let mod_blocks: Vec<f32> = [eff_clock_w, media_w, weather_w, ring_w]
+        let mod_blocks: Vec<f32> = [eff_clock_w, media_w, weather_w, ring_w, bhub_w]
             .into_iter()
             .filter(|&w| w > 0.0)
             .collect();
@@ -503,6 +688,38 @@ impl FloatingDock {
         } else {
             mod_blocks.iter().sum::<f32>() + ((mod_blocks.len() - 1) as f32) * 6.0 + 14.0
         };
+
+        let icons_budget = if is_modular {
+            (max_bar_w - left_mod_total - 28.0).max(base_fixed_w + slot_stride * 2.0)
+        } else if is_capsule {
+            (max_bar_w - 26.0).max(base_fixed_w + slot_stride * 2.0)
+        } else {
+            (max_bar_w * 0.48).max(base_fixed_w + slot_stride * 2.0)
+        };
+        let avail_for_running = (icons_budget - base_fixed_w - 12.0).max(0.0);
+        let raw_cap = (avail_for_running / slot_stride).floor() as usize;
+
+        let (unpinned, left_hidden, right_hidden): (Vec<&OpenWindow>, usize, usize) = if total_running == 0 {
+            self.running_scroll = 0;
+            self.running_max_scroll = 0;
+            (Vec::new(), 0, 0)
+        } else if total_running <= raw_cap.max(1) && raw_cap >= total_running {
+            self.running_scroll = 0;
+            self.running_max_scroll = 0;
+            (unpinned_all, 0, 0)
+        } else {
+            // Reserve up to 2 arrow slots so scrolling left/right NEVER changes dock width
+            let vis_cap = raw_cap.saturating_sub(2).max(2).min(total_running);
+            self.running_max_scroll = total_running.saturating_sub(vis_cap);
+            self.running_scroll = self.running_scroll.min(self.running_max_scroll);
+            let start = self.running_scroll;
+            let end = (start + vis_cap).min(total_running);
+            let lh = start;
+            let rh = total_running.saturating_sub(end);
+            (unpinned_all[start..end].to_vec(), lh, rh)
+        };
+
+        let items = build_icon_items(&unpinned, left_hidden, right_hidden);
 
         let icons_base_w = calc_icons_w(&items);
         let center_pill_w = icons_base_w + 22.0;
@@ -518,8 +735,8 @@ impl FloatingDock {
 
         let win_w = bar_w + SIDE_PAD * 2;
         let win_h = h + TOP_HEADROOM;
-        let x = mon.left + (mon_w - win_w) / 2;
-        let base_y = mon.bottom - h - pad_bottom - TOP_HEADROOM;
+        let x = anchor_rect.left + (mon_w - win_w) / 2;
+        let base_y = anchor_rect.bottom - h - pad_bottom - TOP_HEADROOM;
         let draw_y = base_y + self.dodge_y_offset.round() as i32;
 
         self.last_w = win_w;
@@ -566,17 +783,22 @@ impl FloatingDock {
         let mut scales = Vec::with_capacity(items.len());
         let mut total_extra = 0.0f32;
         let wave_radius = icon_slot * 2.25;
+        let mag_amp = (settings.dock_mag_percent.clamp(0, 60) as f32) / 100.0;
         for &bcx in &base_centers {
             let d = (bcx - mag_focus_x).abs() / wave_radius;
             let wave = if d < 1.0 { 0.5 * (1.0 + (d * PI).cos()) } else { 0.0 };
-            let sc = 1.0 + 0.36 * mag_strength * wave;
+            let sc = 1.0 + mag_amp * mag_strength * wave;
             total_extra += (sc - 1.0) * icon_slot * 0.86;
             scales.push(sc);
         }
 
         let mut icon_rects = Vec::with_capacity(items.len());
         let mut sep_xs = Vec::new();
-        let mut draw_x = icons_start_x - total_extra * 0.5;
+        let mut draw_x = if is_modular {
+            icons_start_x
+        } else {
+            icons_start_x - total_extra * 0.5
+        };
         for (i, it) in items.iter().enumerate() {
             if it.sep_before {
                 sep_xs.push(draw_x + 4.5);
@@ -605,9 +827,9 @@ impl FloatingDock {
 
             if is_modular {
                 let panel_rc = D2D_RECT_F {
-                    left: (bar_x0 - swell * 0.35).max(2.0),
+                    left: bar_x0,
                     top: bar_y,
-                    right: (bar_x0 + bar_wf + swell * 0.65).min(win_wf - 2.0),
+                    right: (bar_x0 + bar_wf + swell).min(win_wf - 2.0),
                     bottom: bar_y + hf,
                 };
                 g.draw_liquid_glass_panel(panel_rc, rad.max(16.0), surf, theme.accent, theme.glass_sheen, 10, false);
@@ -647,21 +869,21 @@ impl FloatingDock {
                 }
 
                 if mod_media {
+                    let mrc = D2D_RECT_F { left: mx, top: card_top, right: mx + media_w, bottom: card_bot };
+                    draw_inner_module_card(g, mrc, surf, 11.0);
+                    let cov_sz = (card_bot - card_top - 8.0).clamp(26.0, 38.0);
+                    let cov_rc = D2D_RECT_F {
+                        left: mrc.left + 5.0,
+                        top: (card_top + card_bot - cov_sz) * 0.5,
+                        right: mrc.left + 5.0 + cov_sz,
+                        bottom: (card_top + card_bot + cov_sz) * 0.5,
+                    };
+                    zones.push(HitZone {
+                        rect: cov_rc,
+                        action: HitAction::ToggleIslandMedia,
+                        tooltip: Some("Buka Dynamic Island".to_string()),
+                    });
                     if let Some(sel) = &media.selected {
-                        let mrc = D2D_RECT_F { left: mx, top: card_top, right: mx + media_w, bottom: card_bot };
-                        draw_inner_module_card(g, mrc, surf, 11.0);
-                        let cov_sz = (card_bot - card_top - 8.0).clamp(26.0, 38.0);
-                        let cov_rc = D2D_RECT_F {
-                            left: mrc.left + 5.0,
-                            top: (card_top + card_bot - cov_sz) * 0.5,
-                            right: mrc.left + 5.0 + cov_sz,
-                            bottom: (card_top + card_bot + cov_sz) * 0.5,
-                        };
-                        zones.push(HitZone {
-                            rect: cov_rc,
-                            action: HitAction::ToggleIslandMedia,
-                            tooltip: Some("Buka Dynamic Island".to_string()),
-                        });
                         if let Some(img) = &cover_img {
                             g.draw_decoded_image_rounded(img, cov_rc, 7.0);
                         } else {
@@ -761,8 +983,36 @@ impl FloatingDock {
                             };
                             g.draw_glyph(glyph, (rc.left + rc.right) * 0.5, (rc.top + rc.bottom) * 0.5, if primary { 10.0 } else { 9.0 }, gcol);
                         }
-                        mx += media_w + 6.0;
+                    } else {
+                        let cx = (cov_rc.left + cov_rc.right) * 0.5;
+                        let cy = (cov_rc.top + cov_rc.bottom) * 0.5;
+                        let r = cov_sz * 0.44;
+                        if let Ok(b) = g.brush(color_f(theme.accent, 0.35)) {
+                            unsafe { g.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r }, &b) };
+                        }
+                        g.draw_glyph("play", cx + 1.0, cy, 10.0, color_f(surf.text_primary, 0.85));
+                        g.draw_text(
+                            "Siap Memutar",
+                            D2D_RECT_F { left: cov_rc.right + 8.0, top: mrc.top + 5.0, right: mrc.right - 8.0, bottom: mrc.top + 21.0 },
+                            10.6,
+                            1,
+                            false,
+                            false,
+                            TextAlign::Left,
+                            color_f(surf.text_primary, 0.82),
+                        );
+                        g.draw_text(
+                            "Klik untuk Dynamic Island",
+                            D2D_RECT_F { left: cov_rc.right + 8.0, top: mrc.top + 20.0, right: mrc.right - 8.0, bottom: mrc.bottom - 5.0 },
+                            9.2,
+                            0,
+                            false,
+                            false,
+                            TextAlign::Left,
+                            color_f(surf.text_secondary, 0.72),
+                        );
                     }
+                    mx += media_w + 6.0;
                 }
 
                 if mod_weather {
@@ -858,6 +1108,73 @@ impl FloatingDock {
                     mx += ring_w + 6.0;
                 }
 
+                if mod_bhub {
+                    let brc = D2D_RECT_F { left: mx, top: card_top, right: mx + bhub_w, bottom: card_bot };
+                    let zbh = zones.len();
+                    zones.push(HitZone {
+                        rect: brc,
+                        action: HitAction::RefreshPeripherals,
+                        tooltip: Some(bhub_tip.clone()),
+                    });
+                    let hov = hover_idx == Some(zbh);
+                    draw_inner_module_card(g, brc, surf, 11.0);
+                    if hov {
+                        if let Ok(bd) = g.brush(color_f(theme.accent, 0.72)) {
+                            let rr = D2D1_ROUNDED_RECT { rect: brc, radiusX: 11.0, radiusY: 11.0 };
+                            unsafe { g.rt.DrawRoundedRectangle(&rr, &bd, 1.05, None) };
+                        }
+                    }
+                    let track_col = if surf.is_light { rgba_u8(15, 23, 42, 28) } else { rgba_u8(255, 255, 255, 28) };
+                    let cy = (brc.top + brc.bottom) * 0.5;
+                    if periph.devices.is_empty() {
+                        g.draw_device_icon(DeviceKind::Mouse, brc.left + 17.0, cy, 13.5, color_f(surf.text_secondary, 0.88));
+                        g.draw_text(
+                            "--%",
+                            D2D_RECT_F { left: brc.left + 28.0, top: brc.top, right: brc.right - 6.0, bottom: brc.bottom },
+                            10.6,
+                            1,
+                            true,
+                            false,
+                            TextAlign::Center,
+                            color_f(surf.text_muted, 0.90),
+                        );
+                    } else if periph.devices.len() == 1 {
+                        let d = &periph.devices[0];
+                        let dcol = if d.charging { theme.ok } else if d.percent <= 20 { theme.danger } else if d.percent <= 45 { theme.warn } else { theme.ok };
+                        let rcx = brc.left + 16.0;
+                        g.draw_arc_ring(rcx, cy, 10.5, 2.2, d.percent as f32, track_col, color_f(dcol, 0.96));
+                        g.draw_device_icon(d.kind, rcx, cy, 10.5, color_f(surf.text_primary, 0.96));
+                        g.draw_text(
+                            &format!("{}%", d.percent),
+                            D2D_RECT_F { left: rcx + 12.0, top: brc.top, right: brc.right - 4.0, bottom: brc.bottom },
+                            10.6,
+                            2,
+                            true,
+                            false,
+                            TextAlign::Center,
+                            color_f(dcol, 0.98),
+                        );
+                    } else {
+                        let half = bhub_w * 0.5;
+                        for (di, d) in periph.devices.iter().take(2).enumerate() {
+                            let sx = brc.left + (di as f32) * half;
+                            let dcol = if d.charging { theme.ok } else if d.percent <= 20 { theme.danger } else if d.percent <= 45 { theme.warn } else { theme.ok };
+                            g.draw_device_icon(d.kind, sx + 12.0, cy, 11.5, color_f(dcol, 0.96));
+                            g.draw_text(
+                                &format!("{}%", d.percent),
+                                D2D_RECT_F { left: sx + 20.0, top: brc.top, right: sx + half - 2.0, bottom: brc.bottom },
+                                9.8,
+                                2,
+                                true,
+                                false,
+                                TextAlign::Center,
+                                color_f(surf.text_primary, 0.96),
+                            );
+                        }
+                    }
+                    mx += bhub_w + 6.0;
+                }
+
                 if !mod_blocks.is_empty() {
                     let div_x = mx + 2.0;
                     if let Ok(sep_br) = g.brush(if surf.is_light { rgba_u8(15, 23, 42, 42) } else { rgba_u8(255, 255, 255, 42) }) {
@@ -892,7 +1209,14 @@ impl FloatingDock {
             } else {
                 // Segmented 3 pills
                 let left_w = 138.0f32.min(bar_wf * 0.24);
-                let right_w = 256.0f32.min(bar_wf * 0.34);
+                let mut rw = 256.0f32;
+                if settings.dock_show_power_btn {
+                    rw += 38.0;
+                }
+                if settings.dock_show_battery_hub {
+                    rw += 38.0;
+                }
+                let right_w = rw.min(bar_wf * 0.42);
                 let cw = (center_pill_w + swell).min(bar_wf - left_w - right_w - 20.0).max(120.0);
                 let cx0 = bar_x0 + (bar_wf - cw) * 0.5;
                 g.draw_liquid_glass_panel(
@@ -969,9 +1293,13 @@ impl FloatingDock {
                     IconKind::AppsGrid => HitAction::OpenSpotlightApps,
                     IconKind::Explorer => HitAction::Explorer,
                     IconKind::Pinned(pi) => HitAction::PinnedApp(pi),
+                    IconKind::ScrollLeft(_) => HitAction::ScrollApps(-2),
                     IconKind::Running(ri) => HitAction::RunningWin(unpinned[ri].hwnd),
+                    IconKind::ScrollRight(_) => HitAction::ScrollApps(2),
+                    IconKind::BatteryHub => HitAction::RefreshPeripherals,
                     IconKind::Lock => HitAction::ToggleWidgetLock,
                     IconKind::Modules => HitAction::OpenDockModules,
+                    IconKind::Power => HitAction::QuitApp,
                 };
                 zones.push(HitZone {
                     rect: rc,
@@ -1029,10 +1357,12 @@ impl FloatingDock {
                     IconKind::Pinned(pi) => {
                         let app = &settings.dock_apps[pi];
                         let is_run = !app.path.is_empty()
-                            && Path::new(&app.path)
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .map_or(false, |st| running_procs.contains(&st.to_lowercase()));
+                            && (open_wins.iter().any(|w| !w.exe_path.is_empty() && w.exe_path.eq_ignore_ascii_case(&app.path))
+                                || (!app.path.to_lowercase().starts_with("shell:")
+                                    && Path::new(&app.path)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .map_or(false, |st| running_procs.contains(&st.to_lowercase()))));
                         draw_dock_slot_bg(g, rc, hov, false, surf.is_light, theme.accent);
                         let pad = 5.5 * sc;
                         let ico_rc = D2D_RECT_F {
@@ -1041,8 +1371,15 @@ impl FloatingDock {
                             right: rc.right - pad,
                             bottom: rc.bottom - pad,
                         };
-                        if let Some(bmp) = g.exe_icon_bitmap(&app.path) {
-                            g.draw_bitmap(&bmp, ico_rc);
+                        if !app.path.is_empty() {
+                            if let Some(bmp) = g.exe_icon_bitmap(&app.path) {
+                                g.draw_bitmap(&bmp, ico_rc);
+                            } else {
+                                let initial = app.name.chars().next().unwrap_or('A').to_uppercase().to_string();
+                                g.draw_text(&initial, ico_rc, 13.5 * sc, 2, false, false, TextAlign::Center, color_f(surf.text_primary, 0.92));
+                            }
+                        } else if !app.url.is_empty() {
+                            draw_dock_web_badge(g, ico_rc, &app.name, &app.url, sc);
                         } else {
                             let initial = app.name.chars().next().unwrap_or('A').to_uppercase().to_string();
                             g.draw_text(&initial, ico_rc, 13.5 * sc, 2, false, false, TextAlign::Center, color_f(surf.text_primary, 0.92));
@@ -1058,6 +1395,38 @@ impl FloatingDock {
                                 unsafe { g.rt.FillRoundedRectangle(&dot, &br) };
                             }
                         }
+                    }
+                    IconKind::ScrollLeft(cnt) => {
+                        draw_dock_slot_bg(g, rc, hov, false, surf.is_light, theme.accent);
+                        let cx = (rc.left + rc.right) * 0.5;
+                        let cy = (rc.top + rc.bottom) * 0.5;
+                        g.draw_glyph("chevron_left", cx, cy - 3.5, 10.5 * sc.min(1.2), color_f(if hov { surf.accent_text } else { surf.text_primary }, 0.96));
+                        g.draw_text(
+                            &format!("+{cnt}"),
+                            D2D_RECT_F { left: rc.left, top: cy + 3.0, right: rc.right, bottom: rc.bottom - 2.0 },
+                            8.2,
+                            2,
+                            true,
+                            false,
+                            TextAlign::Center,
+                            color_f(surf.accent_text, 0.94),
+                        );
+                    }
+                    IconKind::ScrollRight(cnt) => {
+                        draw_dock_slot_bg(g, rc, hov, false, surf.is_light, theme.accent);
+                        let cx = (rc.left + rc.right) * 0.5;
+                        let cy = (rc.top + rc.bottom) * 0.5;
+                        g.draw_glyph("chevron_right", cx, cy - 3.5, 10.5 * sc.min(1.2), color_f(if hov { surf.accent_text } else { surf.text_primary }, 0.96));
+                        g.draw_text(
+                            &format!("+{cnt}"),
+                            D2D_RECT_F { left: rc.left, top: cy + 3.0, right: rc.right, bottom: rc.bottom - 2.0 },
+                            8.2,
+                            2,
+                            true,
+                            false,
+                            TextAlign::Center,
+                            color_f(surf.accent_text, 0.94),
+                        );
                     }
                     IconKind::Running(ri) => {
                         let w = unpinned[ri];
@@ -1085,6 +1454,9 @@ impl FloatingDock {
                             unsafe { g.rt.FillRoundedRectangle(&dot, &br) };
                         }
                     }
+                    IconKind::BatteryHub => {
+                        draw_dock_bhub_btn(g, rc, hov, surf.is_light, theme, periph, surf.text_primary, surf.text_secondary);
+                    }
                     IconKind::Lock => {
                         draw_dock_lock_btn(g, rc, hov, widgets_locked, surf.is_light, theme.accent, theme.warn, surf.text_secondary);
                     }
@@ -1100,6 +1472,9 @@ impl FloatingDock {
                             }
                         }
                     }
+                    IconKind::Power => {
+                        draw_dock_power_btn(g, rc, hov, surf.is_light, theme.danger);
+                    }
                 }
             }
 
@@ -1107,6 +1482,22 @@ impl FloatingDock {
             if !is_capsule && !is_modular {
                 let mut rx = bar_x0 + bar_wf - 12.0;
                 let lk_sz = (icon_slot - 4.0).clamp(28.0, 36.0);
+                if settings.dock_show_power_btn {
+                    let pw_rc = D2D_RECT_F {
+                        left: rx - lk_sz,
+                        top: bar_y + (hf - lk_sz) * 0.5,
+                        right: rx,
+                        bottom: bar_y + (hf + lk_sz) * 0.5,
+                    };
+                    let zpw = zones.len();
+                    zones.push(HitZone {
+                        rect: pw_rc,
+                        action: HitAction::QuitApp,
+                        tooltip: Some("Matikan Vesper".to_string()),
+                    });
+                    draw_dock_power_btn(g, pw_rc, hover_idx == Some(zpw), surf.is_light, theme.danger);
+                    rx = pw_rc.left - 6.0;
+                }
                 let lk_rc = D2D_RECT_F {
                     left: rx - lk_sz,
                     top: bar_y + (hf - lk_sz) * 0.5,
@@ -1120,7 +1511,24 @@ impl FloatingDock {
                     tooltip: Some(if widgets_locked { "Buka Kunci Widget".to_string() } else { "Kunci Widget".to_string() }),
                 });
                 draw_dock_lock_btn(g, lk_rc, hover_idx == Some(zlk), widgets_locked, surf.is_light, theme.accent, theme.warn, surf.text_secondary);
-                rx = lk_rc.left - 10.0;
+                rx = lk_rc.left - 8.0;
+
+                if settings.dock_show_battery_hub {
+                    let bh_rc = D2D_RECT_F {
+                        left: rx - lk_sz,
+                        top: bar_y + (hf - lk_sz) * 0.5,
+                        right: rx,
+                        bottom: bar_y + (hf + lk_sz) * 0.5,
+                    };
+                    let zbh = zones.len();
+                    zones.push(HitZone {
+                        rect: bh_rc,
+                        action: HitAction::RefreshPeripherals,
+                        tooltip: Some(bhub_tip.clone()),
+                    });
+                    draw_dock_bhub_btn(g, bh_rc, hover_idx == Some(zbh), surf.is_light, theme, periph, surf.text_primary, surf.text_secondary);
+                    rx = bh_rc.left - 8.0;
+                }
 
                 let pct = if snap.has_battery { snap.battery_percent } else { snap.cpu_percent.round() as u8 };
                 let pct_txt = format!("{pct}%");
@@ -1169,7 +1577,7 @@ impl FloatingDock {
             if let Some(hi) = hover_idx {
                 if let Some(z) = zones.get(hi) {
                     if let Some(tip) = &z.tooltip {
-                        let tw = ((tip.chars().count() as f32) * 6.4 + 18.0).clamp(46.0, 184.0);
+                        let tw = ((tip.chars().count() as f32) * 6.4 + 18.0).clamp(46.0, 260.0);
                         let th = 22.0f32;
                         let cx = (z.rect.left + z.rect.right) * 0.5;
                         let tl = (cx - tw * 0.5).clamp(4.0, (win_wf - tw - 4.0).max(4.0));
@@ -1274,6 +1682,96 @@ fn draw_dock_lock_btn(
     );
 }
 
+fn format_periph_tooltip(periph: &PeripheralSnapshot) -> String {
+    if periph.devices.is_empty() {
+        return "BatteryHub: Belum ada perangkat (Klik pindai)".to_string();
+    }
+    periph
+        .devices
+        .iter()
+        .take(3)
+        .map(|d| {
+            if d.charging {
+                format!("{} {}% (Mengisi)", d.name, d.percent)
+            } else {
+                format!("{} {}%", d.name, d.percent)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  |  ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dock_bhub_btn(
+    g: &mut GfxEngine,
+    rc: D2D_RECT_F,
+    hovered: bool,
+    is_light: bool,
+    theme: &Theme,
+    periph: &PeripheralSnapshot,
+    text_primary: Rgb,
+    text_secondary: Rgb,
+) {
+    draw_dock_slot_bg(g, rc, hovered, false, is_light, theme.accent);
+    let cx = (rc.left + rc.right) * 0.5;
+    let cy = (rc.top + rc.bottom) * 0.5;
+    let track = if is_light { rgba_u8(15, 23, 42, 28) } else { rgba_u8(255, 255, 255, 28) };
+    if let Some(d) = periph.devices.first() {
+        let rcol = if d.charging { theme.ok } else if d.percent <= 20 { theme.danger } else if d.percent <= 45 { theme.warn } else { theme.ok };
+        let r = ((rc.right - rc.left) * 0.34).clamp(10.0, 15.0);
+        g.draw_arc_ring(cx, cy, r, 2.2, d.percent as f32, track, color_f(rcol, 0.96));
+        g.draw_device_icon(d.kind, cx, cy, (r * 0.95).clamp(10.5, 14.5), color_f(text_primary, 0.96));
+    } else {
+        g.draw_device_icon(DeviceKind::Mouse, cx, cy, ((rc.right - rc.left) * 0.40).clamp(12.0, 17.0), color_f(text_secondary, 0.90));
+    }
+}
+
+fn draw_dock_power_btn(g: &GfxEngine, rc: D2D_RECT_F, hovered: bool, is_light: bool, danger: Rgb) {
+    let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 10.0, radiusY: 10.0 };
+    let fill = if hovered {
+        color_f(danger, 0.90)
+    } else if is_light {
+        color_f(danger, 0.14)
+    } else {
+        color_f(danger, 0.18)
+    };
+    if let Ok(br) = g.brush(fill) {
+        unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+    }
+    let rim = if hovered { color_f(danger, 0.98) } else { color_f(danger, 0.42) };
+    if let Ok(bd) = g.brush(rim) {
+        unsafe { g.rt.DrawRoundedRectangle(&rr, &bd, 1.05, None) };
+    }
+    let cx = (rc.left + rc.right) * 0.5;
+    let cy = (rc.top + rc.bottom) * 0.5;
+    let r = ((rc.right - rc.left) * 0.21).clamp(5.2, 7.6);
+    let fg = if hovered { rgba_u8(255, 255, 255, 250) } else { color_f(danger, 0.96) };
+    if let Ok(br) = g.brush(fg) {
+        let mut prev: Option<D2D_POINT_2F> = None;
+        let segs = 18;
+        let a0 = -PI * 0.25;
+        let a1 = PI * 1.25;
+        for i in 0..=segs {
+            let t = (i as f32) / (segs as f32);
+            let ang = a0 + (a1 - a0) * t;
+            let pt = D2D_POINT_2F { x: cx + r * ang.cos(), y: cy + r * ang.sin() };
+            if let Some(p) = prev {
+                unsafe { g.rt.DrawLine(p, pt, &br, 1.75, None) };
+            }
+            prev = Some(pt);
+        }
+        unsafe {
+            g.rt.DrawLine(
+                D2D_POINT_2F { x: cx, y: cy - r * 1.12 },
+                D2D_POINT_2F { x: cx, y: cy - r * 0.08 },
+                &br,
+                1.85,
+                None,
+            );
+        }
+    }
+}
+
 fn draw_dock_slot_bg(g: &GfxEngine, rc: D2D_RECT_F, hovered: bool, active: bool, is_light: bool, accent: Rgb) {
     let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 10.0, radiusY: 10.0 };
     let fill = if hovered {
@@ -1295,18 +1793,77 @@ fn draw_dock_slot_bg(g: &GfxEngine, rc: D2D_RECT_F, hovered: bool, active: bool,
     }
 }
 
-fn launch_or_focus_entry(app: &DockAppEntry, open_wins: &[OpenWindow]) {
+fn draw_dock_web_badge(g: &mut GfxEngine, ico_rc: D2D_RECT_F, name: &str, url: &str, sc: f32) {
+    let low = format!("{url} {name}").to_lowercase();
+    let (bg, tag) = if low.contains("youtube") {
+        (Rgb::new(239, 68, 68), "play")
+    } else if low.contains("chatgpt") || low.contains("openai") {
+        (Rgb::new(16, 163, 127), "AI")
+    } else if low.contains("google") {
+        (Rgb::new(245, 158, 11), "G")
+    } else if low.contains("spotify") {
+        (Rgb::new(34, 197, 94), "S")
+    } else if low.contains("github") {
+        (Rgb::new(51, 65, 85), "GH")
+    } else if low.contains("discord") {
+        (Rgb::new(99, 102, 241), "D")
+    } else if low.contains("gmail") || low.contains("mail.google") {
+        (Rgb::new(234, 67, 53), "M")
+    } else if low.contains("netflix") {
+        (Rgb::new(220, 38, 38), "N")
+    } else if low.contains("twitch") {
+        (Rgb::new(145, 70, 255), "TW")
+    } else {
+        (Rgb::new(56, 189, 248), "")
+    };
+    let rad = ((ico_rc.right - ico_rc.left) * 0.28).clamp(5.0, 9.0);
+    if let Ok(br) = g.brush(color_f(bg, 0.94)) {
+        let rr = D2D1_ROUNDED_RECT { rect: ico_rc, radiusX: rad, radiusY: rad };
+        unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+    }
+    if tag == "play" {
+        g.draw_glyph(
+            "play",
+            (ico_rc.left + ico_rc.right) * 0.5 + 0.8,
+            (ico_rc.top + ico_rc.bottom) * 0.5,
+            11.0 * sc,
+            rgba_u8(255, 255, 255, 250),
+        );
+    } else {
+        let txt = if tag.is_empty() {
+            name.chars().take(2).collect::<String>().to_uppercase()
+        } else {
+            tag.to_string()
+        };
+        g.draw_text(
+            &txt,
+            ico_rc,
+            10.5 * sc,
+            2,
+            false,
+            false,
+            TextAlign::Center,
+            rgba_u8(255, 255, 255, 252),
+        );
+    }
+}
+
+fn launch_or_focus_entry(app: &DockAppEntry, open_wins: &[OpenWindow], browser_path: &str) {
     if !app.url.trim().is_empty() {
-        let _ = open_url_default(&app.url);
+        let _ = open_url_with_browser(&app.url, browser_path);
         return;
     }
     if !app.path.trim().is_empty() {
-        if let Some(stem) = Path::new(&app.path).file_stem().and_then(|s| s.to_str()) {
-            let low = stem.to_lowercase();
-            if let Some(w) = open_wins.iter().find(|w| w.proc_name.to_lowercase() == low) {
-                toggle_or_focus_window(w.hwnd);
-                return;
-            }
+        if let Some(w) = open_wins.iter().find(|w| {
+            (!w.exe_path.is_empty() && w.exe_path.eq_ignore_ascii_case(&app.path))
+                || (!app.path.to_lowercase().starts_with("shell:")
+                    && Path::new(&app.path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map_or(false, |st| w.proc_name.eq_ignore_ascii_case(st)))
+        }) {
+            toggle_or_focus_window(w.hwnd);
+            return;
         }
         let _ = launch_local_exe(&app.path, &app.args);
     }

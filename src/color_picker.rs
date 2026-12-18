@@ -5,14 +5,12 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    LoadCursorW, SetCursor, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    LoadCursorW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
 };
 
 use crate::config::{Rgb, Settings, Theme};
-use crate::platform::{
-    cursor_pos, is_vk_down, primary_monitor_rect, sample_screen_pixel, set_clipboard_text,
-};
+use crate::platform::{cursor_pos, primary_monitor_rect, sample_screen_pixel, set_clipboard_text};
 use crate::render::{color_f, rgba_u8, GfxEngine, LayeredSurface, TextAlign};
 
 const WIN_W: i32 = 316;
@@ -98,12 +96,11 @@ impl ColorPickerOverlay {
         self.x = self.x.clamp(mon.left + 12, (mon.right - WIN_W - 12).max(mon.left + 12));
         self.y = self.y.clamp(mon.top + 36, (mon.bottom - WIN_H - 64).max(mon.top + 36));
         self.visible = true;
-        self.picking = start_picking;
-        self.pick_armed_at = Instant::now();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y, 0, 0, SWP_NOSIZE);
         }
+        self.set_picking(start_picking);
     }
 
     pub fn toggle(&mut self) {
@@ -115,6 +112,11 @@ impl ColorPickerOverlay {
     }
 
     pub fn close(&mut self) {
+        if self.picking || self.drag.is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.visible = false;
         self.picking = false;
         self.drag = None;
@@ -124,12 +126,51 @@ impl ColorPickerOverlay {
         }
     }
 
+    fn set_picking(&mut self, on: bool) {
+        self.picking = on;
+        self.pick_armed_at = Instant::now();
+        unsafe {
+            if on {
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetCapture(self.hwnd);
+            } else if self.drag.is_none() {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.apply_cursor();
+    }
+
+    pub fn on_escape(&mut self) -> bool {
+        if self.picking {
+            self.set_picking(false);
+            self.show_toast("Eyedropper dibatalkan");
+            return true;
+        }
+        self.close();
+        false
+    }
+
+    pub fn on_capture_lost(&mut self) -> bool {
+        self.drag = None;
+        if self.picking {
+            self.picking = false;
+            return true;
+        }
+        false
+    }
+
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.picking
     }
 
     pub fn apply_cursor(&self) {
-        let cid = if self.hover_idx.is_some() { IDC_HAND } else { IDC_ARROW };
+        let cid = if self.picking {
+            IDC_CROSS
+        } else if self.hover_idx.is_some() {
+            IDC_HAND
+        } else {
+            IDC_ARROW
+        };
         unsafe {
             if let Ok(c) = LoadCursorW(None, cid) {
                 SetCursor(c);
@@ -168,22 +209,6 @@ impl ColorPickerOverlay {
         if sampled.r != self.color.r || sampled.g != self.color.g || sampled.b != self.color.b {
             self.color = sampled;
             dirty = true;
-        }
-        // Wait 240ms after arming so the click that started eyedropper doesn't immediately lock
-        if self.pick_armed_at.elapsed() >= Duration::from_millis(240) {
-            if is_vk_down(0x1B) {
-                self.picking = false;
-                self.show_toast("Eyedropper dibatalkan");
-                return true;
-            }
-            if is_vk_down(0x01) {
-                self.picking = false;
-                self.push_recent(sampled);
-                let hex = format_hex(sampled);
-                let _ = set_clipboard_text(&hex);
-                self.show_toast(&format!("{hex} disalin"));
-                return true;
-            }
         }
         dirty
     }
@@ -235,6 +260,18 @@ impl ColorPickerOverlay {
     }
 
     pub fn on_left_down(&mut self, x: f32, y: f32) -> (bool, ColorPickerEvent) {
+        if self.picking && self.pick_armed_at.elapsed() >= Duration::from_millis(120) {
+            let pt = cursor_pos();
+            let (r, g, b) = sample_screen_pixel(pt.x, pt.y);
+            let sampled = Rgb::new(r, g, b);
+            self.color = sampled;
+            self.set_picking(false);
+            self.push_recent(sampled);
+            let hex = format_hex(sampled);
+            let _ = set_clipboard_text(&hex);
+            self.show_toast(&format!("{hex} disalin"));
+            return (true, ColorPickerEvent::None);
+        }
         let zones = self.zones.clone();
         for z in zones {
             if x >= z.rect.left && x <= z.rect.right && y >= z.rect.top && y <= z.rect.bottom {
@@ -244,13 +281,13 @@ impl ColorPickerOverlay {
                         return (false, ColorPickerEvent::None);
                     }
                     CpAction::StartPick => {
-                        self.picking = !self.picking;
-                        self.pick_armed_at = Instant::now();
+                        let next = !self.picking;
+                        self.set_picking(next);
                         return (true, ColorPickerEvent::None);
                     }
                     CpAction::SelectColor(c) => {
                         self.color = c;
-                        self.picking = false;
+                        self.set_picking(false);
                         let hex = format_hex(c);
                         let _ = set_clipboard_text(&hex);
                         self.show_toast(&format!("{hex} disalin"));

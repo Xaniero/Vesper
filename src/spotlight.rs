@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{Settings, Theme};
 use crate::platform::{
-    open_shell_item, open_url_default, primary_monitor_rect, scan_installed_apps,
+    open_shell_item, open_url_with_browser, primary_monitor_rect, scan_installed_apps,
     search_user_files, set_clipboard_text, FileSearchResult, InstalledApp,
 };
 use crate::render::{color_f, rgba_u8, GfxEngine, LayeredSurface, TextAlign};
@@ -65,6 +65,7 @@ pub struct SpotlightOverlay {
     zones: Vec<SpotZone>,
     hover_idx: Option<usize>,
     last_results: Vec<ResultEntry>,
+    browser_path: String,
 }
 
 impl SpotlightOverlay {
@@ -85,6 +86,7 @@ impl SpotlightOverlay {
             zones: Vec::new(),
             hover_idx: None,
             last_results: Vec::new(),
+            browser_path: String::new(),
         }
     }
 
@@ -186,7 +188,7 @@ impl SpotlightOverlay {
             0x0D => {
                 // ENTER
                 if let Some(entry) = self.last_results.get(self.selected_idx).cloned() {
-                    execute_result(&entry);
+                    execute_result(&entry, &self.browser_path);
                     self.close();
                 }
                 false
@@ -297,7 +299,7 @@ impl SpotlightOverlay {
                         return true;
                     }
                     SpotAction::Execute(entry) => {
-                        execute_result(&entry);
+                        execute_result(&entry, &self.browser_path);
                         self.close();
                         return false;
                     }
@@ -403,6 +405,7 @@ impl SpotlightOverlay {
         if !self.visible {
             return;
         }
+        self.browser_path = settings.preferred_browser_path.clone();
         self.ensure_apps_loaded();
         let results = self.build_results(settings);
         self.last_results = results.clone();
@@ -747,7 +750,7 @@ impl SpotlightOverlay {
     }
 }
 
-fn execute_result(entry: &ResultEntry) {
+fn execute_result(entry: &ResultEntry, browser_path: &str) {
     match entry {
         ResultEntry::App { path, .. } | ResultEntry::File { path, .. } => {
             let _ = open_shell_item(path);
@@ -761,7 +764,7 @@ fn execute_result(entry: &ResultEntry) {
         ResultEntry::WebSearch { query } => {
             let encoded = query.replace(' ', "+");
             let url = format!("https://www.google.com/search?q={encoded}");
-            let _ = open_url_default(&url);
+            let _ = open_url_with_browser(&url, browser_path);
         }
     }
 }

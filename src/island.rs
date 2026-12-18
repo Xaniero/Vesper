@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -21,9 +22,10 @@ use crate::media::{
     MediaController, MediaSnapshot,
 };
 use crate::platform::{
-    cursor_pos, format_speed, get_clipboard_text, indonesian_day_name, indonesian_month_full,
-    indonesian_month_short, launch_local_exe, local_datetime, primary_monitor_rect, raise_topmost,
-    set_clipboard_text, toggle_or_focus_window, OpenWindow, SystemSnapshot,
+    classify_clipboard_file_kind, cursor_pos, format_speed, get_clipboard_files,
+    get_clipboard_text, indonesian_day_name, indonesian_month_full, indonesian_month_short,
+    launch_local_exe, local_datetime, open_shell_item, primary_monitor_rect, raise_topmost,
+    set_clipboard_files, set_clipboard_text, toggle_or_focus_window, OpenWindow, SystemSnapshot,
 };
 use crate::render::{color_f, rgba_u8, DecodedImage, GfxEngine, LayeredSurface, TextAlign};
 
@@ -76,8 +78,10 @@ enum IslandAction {
     PomoReset,
     ClipCapture,
     ClipClear,
-    ClipCopy(usize),
+    ClipRow(usize),
+    ClipOpen(usize),
     ClipTogglePin(usize),
+    ClipDelete(usize),
     AudioSubTab(AudioSubTab),
     MixerMasterMute,
     MixerMasterBar(f32, f32),
@@ -147,6 +151,9 @@ pub struct DynamicIsland {
     // Gesture & hover
     drag: Option<IslandDrag>,
     hover_grabber: bool,
+    clip_scroll: usize,
+    clip_press: Option<(usize, i32, i32)>,
+    pending_file_drag: Option<String>,
     zones: Vec<Zone>,
     hover_idx: Option<usize>,
     // Media art & toast
@@ -215,6 +222,9 @@ impl DynamicIsland {
             seek_dragging: false,
             drag: None,
             hover_grabber: false,
+            clip_scroll: 0,
+            clip_press: None,
+            pending_file_drag: None,
             zones: Vec::new(),
             hover_idx: None,
             cover_key: String::new(),
@@ -253,6 +263,32 @@ impl DynamicIsland {
         self.drag.is_some()
     }
 
+    pub fn take_pending_file_drag(&mut self) -> Option<String> {
+        self.pending_file_drag.take()
+    }
+
+    pub fn on_files_dropped(&mut self, paths: &[String], settings: &mut Settings) -> usize {
+        let added = add_files_to_clipboard_shelf(paths, settings);
+        if added > 0 {
+            self.tab = IslandTab::Clipboard;
+            self.state = IslandState::Expanded;
+            self.vol_flyout_open = false;
+            self.clip_scroll = 0;
+            self.tgt_w = -1.0;
+            if settings.island_hidden_handle {
+                settings.island_hidden_handle = false;
+                settings.save();
+            }
+            let msg = if added == 1 {
+                "1 file disimpan ke Clipboard Shelf".to_string()
+            } else {
+                format!("{added} file disimpan ke Clipboard Shelf")
+            };
+            self.show_toast(&msg);
+        }
+        added
+    }
+
     pub fn apply_cursor(&self) {
         let cid = if self.drag.is_some()
             || self.state == IslandState::Handle
@@ -279,7 +315,7 @@ impl DynamicIsland {
     fn state_geom(&self, st: IslandState, media_active: bool) -> (f32, f32, f32) {
         let top_y = 4.0;
         match st {
-            IslandState::Handle => (116.0, 14.0, 0.0),
+            IslandState::Handle => (128.0, 18.0, 0.0),
             IslandState::Collapsed => {
                 if media_active {
                     let extra = if self.pomo_running { 48.0 } else { 0.0 };
@@ -296,7 +332,7 @@ impl DynamicIsland {
                     (w, 216.0, top_y)
                 }
                 IslandTab::Pomodoro => (416.0, 188.0, top_y),
-                IslandTab::Clipboard => (468.0, 248.0, top_y),
+                IslandTab::Clipboard => (488.0, 294.0, top_y),
                 IslandTab::Audio => (468.0, 312.0, top_y),
             },
         }
@@ -414,8 +450,26 @@ impl DynamicIsland {
         y: f32,
         media: &MediaSnapshot,
         ctrl: &MediaController,
-        _settings: &mut Settings,
+        settings: &mut Settings,
     ) -> bool {
+        if let Some((idx, sx, sy)) = self.clip_press {
+            let cur = cursor_pos();
+            if (cur.x - sx).abs() + (cur.y - sy).abs() >= 7 {
+                self.clip_press = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(item) = settings.clipboard_items.get(idx) {
+                    if matches!(item.kind.as_str(), "file" | "image" | "folder")
+                        && Path::new(&item.content).exists()
+                    {
+                        self.pending_file_drag = Some(item.content.clone());
+                        return false;
+                    }
+                }
+            }
+        }
+
         // Live elastic follow-the-cursor stretch while pulling down or pushing up
         if let Some(d) = &mut self.drag {
             let dy = (cursor_pos().y - d.start_screen_y) as f32;
@@ -597,8 +651,21 @@ impl DynamicIsland {
         dirty
     }
 
-    pub fn on_mouse_wheel(&mut self, screen_x: f32, delta: i16, media: &MediaSnapshot) -> bool {
+    pub fn on_mouse_wheel(&mut self, screen_x: f32, delta: i16, media: &MediaSnapshot, settings: &Settings) -> bool {
         if self.state != IslandState::Expanded {
+            return false;
+        }
+        if self.tab == IslandTab::Clipboard {
+            let max_off = settings.clipboard_items.len().saturating_sub(6);
+            let next = if delta > 0 {
+                self.clip_scroll.saturating_sub(1)
+            } else {
+                (self.clip_scroll + 1).min(max_off)
+            };
+            if next != self.clip_scroll {
+                self.clip_scroll = next;
+                return true;
+            }
             return false;
         }
         let mon = primary_monitor_rect();
@@ -787,8 +854,22 @@ impl DynamicIsland {
                         return true;
                     }
                     IslandAction::ClipCapture => {
+                        let files = get_clipboard_files();
+                        if !files.is_empty() {
+                            let added = add_files_to_clipboard_shelf(&files, settings);
+                            if added > 0 {
+                                self.clip_scroll = 0;
+                                self.show_toast(&format!("{added} file disimpan ke Clipboard Shelf"));
+                                return true;
+                            }
+                        }
                         if let Some(txt) = get_clipboard_text() {
                             let preview: String = txt.lines().next().unwrap_or(&txt).chars().take(42).collect();
+                            let was_pinned = settings
+                                .clipboard_items
+                                .iter()
+                                .find(|it| it.content == txt)
+                                .map_or(false, |it| it.pinned);
                             settings.clipboard_items.retain(|it| it.content != txt);
                             settings.clipboard_items.insert(
                                 0,
@@ -797,14 +878,13 @@ impl DynamicIsland {
                                     kind: "text".to_string(),
                                     label: preview,
                                     content: txt,
-                                    pinned: false,
+                                    pinned: was_pinned,
                                 },
                             );
-                            if settings.clipboard_items.len() > 10 {
-                                settings.clipboard_items.truncate(10);
-                            }
+                            prune_clipboard_shelf(&mut settings.clipboard_items, 14);
                             settings.save();
-                            self.show_toast("Disimpan ke Clipboard Shelf");
+                            self.clip_scroll = 0;
+                            self.show_toast("Teks disimpan ke Clipboard Shelf");
                         } else {
                             self.show_toast("Clipboard kosong");
                         }
@@ -812,14 +892,29 @@ impl DynamicIsland {
                     }
                     IslandAction::ClipClear => {
                         settings.clipboard_items.retain(|it| it.pinned);
+                        self.clip_scroll = 0;
                         settings.save();
                         self.show_toast("Item non-pin dibersihkan");
                         return true;
                     }
-                    IslandAction::ClipCopy(idx) => {
+                    IslandAction::ClipRow(idx) => {
+                        let cur = cursor_pos();
+                        self.clip_press = Some((idx, cur.x, cur.y));
+                        unsafe {
+                            let _ = SetCapture(self.hwnd);
+                        }
+                        return false;
+                    }
+                    IslandAction::ClipOpen(idx) => {
                         if let Some(item) = settings.clipboard_items.get(idx) {
-                            if set_clipboard_text(&item.content) {
-                                self.show_toast("Disalin ke Clipboard");
+                            if Path::new(&item.content).exists() {
+                                if open_shell_item(&item.content) {
+                                    self.show_toast("Membuka file...");
+                                } else {
+                                    self.show_toast("Gagal membuka file");
+                                }
+                            } else {
+                                self.show_toast("File sudah dipindah atau dihapus");
                             }
                         }
                         return true;
@@ -827,7 +922,23 @@ impl DynamicIsland {
                     IslandAction::ClipTogglePin(idx) => {
                         if let Some(item) = settings.clipboard_items.get_mut(idx) {
                             item.pinned = !item.pinned;
+                            let pinned = item.pinned;
                             settings.save();
+                            self.show_toast(if pinned {
+                                "Item di-pin (terkunci aman)"
+                            } else {
+                                "Pin dilepas"
+                            });
+                        }
+                        return true;
+                    }
+                    IslandAction::ClipDelete(idx) => {
+                        if idx < settings.clipboard_items.len() {
+                            settings.clipboard_items.remove(idx);
+                            let max_off = settings.clipboard_items.len().saturating_sub(6);
+                            self.clip_scroll = self.clip_scroll.min(max_off);
+                            settings.save();
+                            self.show_toast("Item dihapus dari Shelf");
                         }
                         return true;
                     }
@@ -894,6 +1005,23 @@ impl DynamicIsland {
     }
 
     pub fn on_left_up(&mut self, settings: &mut Settings) -> bool {
+        if let Some((idx, _, _)) = self.clip_press.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let Some(item) = settings.clipboard_items.get(idx) {
+                if matches!(item.kind.as_str(), "file" | "image" | "folder") {
+                    if !Path::new(&item.content).exists() {
+                        self.show_toast("File tidak ditemukan di lokasi asal");
+                    } else if set_clipboard_files(&[&item.content]) {
+                        self.show_toast("File disalin (siap Ctrl+V)");
+                    }
+                } else if set_clipboard_text(&item.content) {
+                    self.show_toast("Teks disalin ke Clipboard");
+                }
+            }
+            return true;
+        }
         let had_slider_cap = self.vol_dragging || self.seek_dragging || self.mixer_drag.is_some();
         self.vol_dragging = false;
         self.seek_dragging = false;
@@ -1081,9 +1209,13 @@ impl DynamicIsland {
             let surf = theme.island;
 
             if state == IslandState::Handle && !self.animating && !is_dragging {
+                if let Ok(hbr) = g.brush(rgba_u8(0, 0, 0, 2)) {
+                    let hrr = D2D1_ROUNDED_RECT { rect: pill_rc, radiusX: 9.0, radiusY: 9.0 };
+                    unsafe { g.rt.FillRoundedRectangle(&hrr, &hbr) };
+                }
                 if let Ok(br) = g.brush(color_f(theme.accent, 0.86)) {
                     let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: px + (pw - 76.0) * 0.5, top: py + 3.0, right: px + (pw + 76.0) * 0.5, bottom: py + 7.5 },
+                        rect: D2D_RECT_F { left: px + (pw - 76.0) * 0.5, top: py + 4.0, right: px + (pw + 76.0) * 0.5, bottom: py + 8.5 },
                         radiusX: 2.2, radiusY: 2.2,
                     };
                     unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
@@ -1286,48 +1418,133 @@ impl DynamicIsland {
                     draw_pill_btn(g, rst_rc, "Reset", hover_idx == Some(z_rs), false, surf, theme);
                 }
                 IslandTab::Clipboard => {
-                    let cap_rc = D2D_RECT_F { left: px + 18.0, top: py + 48.0, right: px + pw - 114.0, bottom: py + 76.0 };
+                    let cap_rc = D2D_RECT_F { left: px + 18.0, top: py + 46.0, right: px + pw - 134.0, bottom: py + 72.0 };
                     let z_cp = zones.len();
                     zones.push(Zone { rect: cap_rc, action: IslandAction::ClipCapture });
-                    draw_pill_btn(g, cap_rc, "+ Simpan Clipboard Sekarang", hover_idx == Some(z_cp), true, surf, theme);
+                    draw_pill_btn(g, cap_rc, "+ Simpan Clipboard (File / Teks)", hover_idx == Some(z_cp), true, surf, theme);
 
-                    let clr_rc = D2D_RECT_F { left: px + pw - 106.0, top: py + 48.0, right: px + pw - 18.0, bottom: py + 76.0 };
+                    let clr_rc = D2D_RECT_F { left: px + pw - 126.0, top: py + 46.0, right: px + pw - 18.0, bottom: py + 72.0 };
                     let z_cl = zones.len();
                     zones.push(Zone { rect: clr_rc, action: IslandAction::ClipClear });
-                    draw_pill_btn(g, clr_rc, "Bersihkan", hover_idx == Some(z_cl), false, surf, theme);
+                    draw_pill_btn(g, clr_rc, "Hapus Non-Pin", hover_idx == Some(z_cl), false, surf, theme);
 
                     if settings.clipboard_items.is_empty() {
                         g.draw_text(
-                            "Klik '+ Simpan Clipboard' untuk menyimpan teks",
-                            D2D_RECT_F { left: px + 20.0, top: py + 126.0, right: px + pw - 20.0, bottom: py + 158.0 },
-                            12.0, 0, false, false, TextAlign::Center, color_f(surf.text_secondary, 0.78),
+                            "Tarik file dari Explorer ke Dynamic Island atau Dock bawah",
+                            D2D_RECT_F { left: px + 20.0, top: py + 132.0, right: px + pw - 20.0, bottom: py + 158.0 },
+                            12.2, 2, false, false, TextAlign::Center, color_f(surf.text_primary, 0.88),
+                        );
+                        g.draw_text(
+                            "File tersimpan di sini: tinggal seret keluar, klik untuk Ctrl+V, atau klik Buka",
+                            D2D_RECT_F { left: px + 20.0, top: py + 158.0, right: px + pw - 20.0, bottom: py + 184.0 },
+                            10.6, 0, false, false, TextAlign::Center, color_f(surf.text_secondary, 0.78),
                         );
                     } else {
-                        let mut ry = py + 86.0;
-                        for (i, item) in settings.clipboard_items.iter().take(5).enumerate() {
-                            let row_rc = D2D_RECT_F { left: px + 18.0, top: ry, right: px + pw - 58.0, bottom: ry + 26.0 };
-                            let zi = zones.len();
-                            zones.push(Zone { rect: row_rc, action: IslandAction::ClipCopy(i) });
-                            let rbg = if hover_idx == Some(zi) {
-                                color_f(theme.accent, 0.22)
-                            } else if surf.is_light {
-                                rgba_u8(15, 23, 42, 12)
-                            } else {
-                                rgba_u8(255, 255, 255, 12)
-                            };
-                            if let Ok(br) = g.brush(rbg) {
-                                let rr = D2D1_ROUNDED_RECT { rect: row_rc, radiusX: 8.0, radiusY: 8.0 };
-                                unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
-                            }
-                            let lbl = if item.label.is_empty() { &item.content } else { &item.label };
-                            g.draw_text(lbl, D2D_RECT_F { left: row_rc.left + 10.0, top: ry, right: row_rc.right - 8.0, bottom: ry + 26.0 }, 11.5, 1, false, false, TextAlign::Left, color_f(surf.text_primary, 0.94));
+                        let total = settings.clipboard_items.len();
+                        let max_off = total.saturating_sub(6);
+                        let start = self.clip_scroll.min(max_off);
+                        let mut ry = py + 80.0;
+                        for (i, item) in settings.clipboard_items.iter().enumerate().skip(start).take(6) {
+                            let is_file = matches!(item.kind.as_str(), "file" | "image" | "folder");
+                            let del_rc = D2D_RECT_F { left: px + pw - 42.0, top: ry, right: px + pw - 18.0, bottom: ry + 26.0 };
+                            let pin_rc = D2D_RECT_F { left: del_rc.left - 54.0, top: ry, right: del_rc.left - 4.0, bottom: ry + 26.0 };
+                            let row_right = if is_file { pin_rc.left - 48.0 } else { pin_rc.left - 5.0 };
+                            let row_rc = D2D_RECT_F { left: px + 18.0, top: ry, right: row_right, bottom: ry + 26.0 };
 
-                            let pin_rc = D2D_RECT_F { left: px + pw - 52.0, top: ry, right: px + pw - 18.0, bottom: ry + 26.0 };
+                            let zi = zones.len();
+                            zones.push(Zone { rect: row_rc, action: IslandAction::ClipRow(i) });
+                            let rbg = if hover_idx == Some(zi) {
+                                if item.pinned { color_f(theme.warn, 0.24) } else { color_f(theme.accent, 0.22) }
+                            } else if item.pinned {
+                                color_f(theme.warn, 0.14)
+                            } else if surf.is_light {
+                                rgba_u8(15, 23, 42, 10)
+                            } else {
+                                rgba_u8(255, 255, 255, 10)
+                            };
+                            let row_rr = D2D1_ROUNDED_RECT { rect: row_rc, radiusX: 8.0, radiusY: 8.0 };
+                            if let Ok(br) = g.brush(rbg) {
+                                unsafe { g.rt.FillRoundedRectangle(&row_rr, &br) };
+                            }
+                            if item.pinned {
+                                if let Ok(bd) = g.brush(color_f(theme.warn, 0.56)) {
+                                    unsafe { g.rt.DrawRoundedRectangle(&row_rr, &bd, 1.0, None) };
+                                }
+                                if let Ok(bar) = g.brush(color_f(theme.warn, 0.96)) {
+                                    let brc = D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F { left: row_rc.left + 2.0, top: ry + 4.0, right: row_rc.left + 5.0, bottom: ry + 22.0 },
+                                        radiusX: 1.5,
+                                        radiusY: 1.5,
+                                    };
+                                    unsafe { g.rt.FillRoundedRectangle(&brc, &bar) };
+                                }
+                            }
+
+                            let (badge_txt, badge_col) = match item.kind.as_str() {
+                                "image" => ("IMG", Rgb::new(244, 114, 182)),
+                                "folder" => ("DIR", Rgb::new(245, 158, 11)),
+                                "file" => ("FILE", Rgb::new(56, 189, 248)),
+                                _ => ("TXT", theme.accent),
+                            };
+                            let badge_l = row_rc.left + if item.pinned { 8.5 } else { 6.0 };
+                            let brc = D2D_RECT_F { left: badge_l, top: ry + 4.5, right: badge_l + 32.0, bottom: ry + 21.5 };
+                            if let Ok(bbr) = g.brush(color_f(badge_col, 0.22)) {
+                                let brr = D2D1_ROUNDED_RECT { rect: brc, radiusX: 5.0, radiusY: 5.0 };
+                                unsafe { g.rt.FillRoundedRectangle(&brr, &bbr) };
+                            }
+                            g.draw_text(badge_txt, brc, 8.4, 2, true, false, TextAlign::Center, color_f(badge_col, 0.98));
+
+                            let lbl = if item.label.is_empty() { &item.content } else { &item.label };
+                            g.draw_text(
+                                lbl,
+                                D2D_RECT_F { left: brc.right + 7.0, top: ry, right: row_rc.right - 7.0, bottom: ry + 26.0 },
+                                11.2,
+                                if item.pinned { 2 } else { 1 },
+                                false,
+                                false,
+                                TextAlign::Left,
+                                color_f(surf.text_primary, if item.pinned { 0.99 } else { 0.92 }),
+                            );
+
+                            if is_file {
+                                let opn_rc = D2D_RECT_F { left: row_rc.right + 4.0, top: ry, right: pin_rc.left - 4.0, bottom: ry + 26.0 };
+                                let zo = zones.len();
+                                zones.push(Zone { rect: opn_rc, action: IslandAction::ClipOpen(i) });
+                                draw_pill_btn(g, opn_rc, "Buka", hover_idx == Some(zo), false, surf, theme);
+                            }
+
                             let zp = zones.len();
                             zones.push(Zone { rect: pin_rc, action: IslandAction::ClipTogglePin(i) });
-                            draw_pill_btn(g, pin_rc, if item.pinned { "Pin" } else { "-" }, hover_idx == Some(zp), item.pinned, surf, theme);
+                            draw_clip_pin_btn(g, pin_rc, item.pinned, hover_idx == Some(zp), surf, theme);
+
+                            let zd = zones.len();
+                            zones.push(Zone { rect: del_rc, action: IslandAction::ClipDelete(i) });
+                            let d_hov = hover_idx == Some(zd);
+                            let dbg = if d_hov {
+                                color_f(theme.danger, 0.88)
+                            } else if surf.is_light {
+                                rgba_u8(15, 23, 42, 14)
+                            } else {
+                                rgba_u8(255, 255, 255, 14)
+                            };
+                            if let Ok(br) = g.brush(dbg) {
+                                let rr = D2D1_ROUNDED_RECT { rect: del_rc, radiusX: 8.0, radiusY: 8.0 };
+                                unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+                            }
+                            g.draw_text("x", del_rc, 10.5, 2, false, false, TextAlign::Center, if d_hov { rgba_u8(255, 255, 255, 250) } else { color_f(theme.danger, 0.92) });
                             ry += 30.0;
                         }
+
+                        let foot = if total > 6 {
+                            format!("Seret file keluar / klik untuk salin (Ctrl+V)  •  Scroll ({}/{})", start + 1, total)
+                        } else {
+                            "Tarik file ke Island / Dock untuk simpan  •  Seret keluar / klik salin".to_string()
+                        };
+                        g.draw_text(
+                            &foot,
+                            D2D_RECT_F { left: px + 18.0, top: py + ph - 26.0, right: px + pw - 18.0, bottom: py + ph - 10.0 },
+                            9.6, 0, false, false, TextAlign::Center, color_f(surf.text_muted, 0.88),
+                        );
                     }
                 }
                 IslandTab::Audio => {
@@ -1872,4 +2089,165 @@ fn draw_mixer_row(
 
     let pct_txt = if muted { "Mute".to_string() } else { format!("{pct}%") };
     g.draw_text(&pct_txt, D2D_RECT_F { left: bar_r + 6.0, top: y + 2.0, right: x + w, bottom: y + 26.0 }, 11.5, 1, true, false, TextAlign::Right, color_f(text_primary, 0.92));
+}
+
+fn draw_clip_pin_btn(
+    g: &mut GfxEngine,
+    rc: D2D_RECT_F,
+    pinned: bool,
+    hovered: bool,
+    surf: crate::config::SurfaceStyle,
+    theme: &Theme,
+) {
+    let rr = D2D1_ROUNDED_RECT { rect: rc, radiusX: 8.0, radiusY: 8.0 };
+    if pinned {
+        if let Ok(br) = g.brush(color_f(theme.warn, if hovered { 1.0 } else { 0.92 })) {
+            unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+        }
+        let fg = rgba_u8(15, 23, 42, 248);
+        let cx = rc.left + 12.0;
+        let cy = (rc.top + rc.bottom) * 0.5;
+        if let Ok(br) = g.brush(fg) {
+            unsafe {
+                let head = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: cx - 3.6, top: cy - 4.8, right: cx + 3.6, bottom: cy - 1.2 },
+                    radiusX: 1.4,
+                    radiusY: 1.4,
+                };
+                g.rt.FillRoundedRectangle(&head, &br);
+                g.rt.DrawLine(D2D_POINT_2F { x: cx - 4.5, y: cy + 0.6 }, D2D_POINT_2F { x: cx + 4.5, y: cy + 0.6 }, &br, 1.5, None);
+                g.rt.DrawLine(D2D_POINT_2F { x: cx, y: cy - 1.4 }, D2D_POINT_2F { x: cx, y: cy + 5.2 }, &br, 1.6, None);
+            }
+        }
+        g.draw_text(
+            "PIN",
+            D2D_RECT_F { left: rc.left + 19.0, top: rc.top, right: rc.right - 3.0, bottom: rc.bottom },
+            9.6,
+            2,
+            false,
+            false,
+            TextAlign::Center,
+            fg,
+        );
+    } else {
+        let bg = if hovered {
+            color_f(theme.warn, 0.18)
+        } else if surf.is_light {
+            rgba_u8(15, 23, 42, 8)
+        } else {
+            rgba_u8(255, 255, 255, 7)
+        };
+        if let Ok(br) = g.brush(bg) {
+            unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+        }
+        let bdr = if hovered {
+            color_f(theme.warn, 0.72)
+        } else if surf.is_light {
+            rgba_u8(15, 23, 42, 38)
+        } else {
+            rgba_u8(255, 255, 255, 36)
+        };
+        if let Ok(bd) = g.brush(bdr) {
+            unsafe { g.rt.DrawRoundedRectangle(&rr, &bd, 1.0, None) };
+        }
+        let fg = if hovered {
+            color_f(theme.warn, 0.96)
+        } else {
+            color_f(surf.text_muted, 0.72)
+        };
+        let cx = rc.left + 12.0;
+        let cy = (rc.top + rc.bottom) * 0.5;
+        if let Ok(br) = g.brush(fg) {
+            unsafe {
+                g.rt.DrawLine(D2D_POINT_2F { x: cx - 1.2, y: cy - 4.2 }, D2D_POINT_2F { x: cx + 3.6, y: cy + 0.6 }, &br, 1.3, None);
+                g.rt.DrawLine(D2D_POINT_2F { x: cx + 0.8, y: cy - 2.2 }, D2D_POINT_2F { x: cx - 3.4, y: cy + 3.6 }, &br, 1.3, None);
+                g.rt.DrawLine(D2D_POINT_2F { x: cx - 2.8, y: cy - 0.8 }, D2D_POINT_2F { x: cx + 1.8, y: cy + 3.8 }, &br, 1.2, None);
+            }
+        }
+        g.draw_text(
+            "Pin",
+            D2D_RECT_F { left: rc.left + 19.0, top: rc.top, right: rc.right - 3.0, bottom: rc.bottom },
+            9.6,
+            1,
+            false,
+            false,
+            TextAlign::Center,
+            fg,
+        );
+    }
+}
+
+fn add_files_to_clipboard_shelf(paths: &[String], settings: &mut Settings) -> usize {
+    let mut added = 0usize;
+    for raw in paths.iter().take(8) {
+        let p = raw.trim();
+        if p.is_empty() || !Path::new(p).exists() {
+            continue;
+        }
+        let kind = classify_clipboard_file_kind(p).to_string();
+        let label = Path::new(p)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(p)
+            .chars()
+            .take(44)
+            .collect::<String>();
+        let was_pinned = settings
+            .clipboard_items
+            .iter()
+            .find(|it| it.content.eq_ignore_ascii_case(p))
+            .map_or(false, |it| it.pinned);
+        settings
+            .clipboard_items
+            .retain(|it| !it.content.eq_ignore_ascii_case(p));
+        settings.clipboard_items.insert(
+            0,
+            ClipboardItem {
+                id: format!("f{}_{}", added, Instant::now().elapsed().as_nanos()),
+                kind,
+                label,
+                content: p.to_string(),
+                pinned: was_pinned,
+            },
+        );
+        added += 1;
+    }
+    if added > 0 {
+        prune_clipboard_shelf(&mut settings.clipboard_items, 14);
+        settings.save();
+    }
+    added
+}
+
+fn prune_clipboard_shelf(items: &mut Vec<ClipboardItem>, limit: usize) {
+    while items.len() > limit {
+        if let Some(pos) = items.iter().rposition(|it| !it.pinned) {
+            items.remove(pos);
+        } else {
+            items.pop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_oldest_unpinned_items_first() {
+        let mut items: Vec<ClipboardItem> = (0..5)
+            .map(|i| ClipboardItem {
+                id: format!("id{i}"),
+                kind: "file".to_string(),
+                label: format!("f{i}.txt"),
+                content: format!(r"C:\f{i}.txt"),
+                pinned: i == 4,
+            })
+            .collect();
+        prune_clipboard_shelf(&mut items, 3);
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().any(|it| it.id == "id4" && it.pinned));
+        assert!(!items.iter().any(|it| it.id == "id3"));
+    }
 }

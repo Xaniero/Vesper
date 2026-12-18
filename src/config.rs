@@ -51,6 +51,30 @@ pub struct ClipboardItem {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickPanelTile {
+    pub id: String,
+    pub span_w: u8,
+    pub span_h: u8,
+}
+
+pub fn default_quick_panel_tiles() -> Vec<QuickPanelTile> {
+    vec![
+        QuickPanelTile { id: "media".into(), span_w: 4, span_h: 1 },
+        QuickPanelTile { id: "wifi".into(), span_w: 2, span_h: 1 },
+        QuickPanelTile { id: "bluetooth".into(), span_w: 2, span_h: 1 },
+        QuickPanelTile { id: "quick_panel".into(), span_w: 2, span_h: 1 },
+        QuickPanelTile { id: "island".into(), span_w: 1, span_h: 1 },
+        QuickPanelTile { id: "widgets".into(), span_w: 1, span_h: 1 },
+        QuickPanelTile { id: "color_picker".into(), span_w: 1, span_h: 1 },
+        QuickPanelTile { id: "screenshot".into(), span_w: 1, span_h: 1 },
+        QuickPanelTile { id: "focus_lock".into(), span_w: 2, span_h: 1 },
+        QuickPanelTile { id: "display".into(), span_w: 4, span_h: 1 },
+        QuickPanelTile { id: "sound".into(), span_w: 4, span_h: 1 },
+        QuickPanelTile { id: "battery_hub".into(), span_w: 4, span_h: 1 },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -86,11 +110,13 @@ pub struct Settings {
     pub widget_system: bool,
     pub widget_media: bool,
     pub widget_battery: bool,
+    pub widget_battery_hub: bool,
     pub widget_weather: bool,
     pub widget_calendar: bool,
     pub widget_todo: bool,
     pub widget_favorites: bool,
     pub widget_search_bar: bool,
+    pub show_peripheral_battery: bool,
     pub search_greeting_name: String,
     pub weather_enabled: bool,
     pub weather_city: String,
@@ -100,6 +126,17 @@ pub struct Settings {
     pub favorite_apps: Vec<DockAppEntry>,
     pub clipboard_items: Vec<ClipboardItem>,
     pub todos_by_date: HashMap<String, Vec<TodoItem>>,
+    pub todo_color_far: String,
+    pub todo_color_soon: String,
+    pub todo_color_urgent: String,
+    pub todo_urgent_days: i32,
+    pub todo_soon_days: i32,
+    pub ext_cal_enabled: bool,
+    pub ext_cal_name: String,
+    pub ext_cal_source: String,
+    pub ext_cal_color: String,
+    pub preferred_browser_name: String,
+    pub preferred_browser_path: String,
     pub dock_style: String,
     pub dock_surface_style: String,
     pub dock_bg_color: String,
@@ -107,19 +144,29 @@ pub struct Settings {
     pub dock_auto_hide_win_taskbar: bool,
     pub dock_replace_win_taskbar: bool,
     pub dock_dodge_windows: bool,
+    pub dock_follow_cursor: bool,
+    pub onboarding_done: bool,
     pub dock_width_percent: i32,
     pub dock_height_px: i32,
+    pub dock_bottom_margin: i32,
+    pub dock_icon_gap: i32,
+    pub dock_mag_percent: i32,
     pub dock_show_clock: bool,
     pub dock_show_running_apps: bool,
     pub dock_show_explorer: bool,
     pub dock_show_music_jump: bool,
+    pub dock_show_lock_btn: bool,
+    pub dock_show_apps_btn: bool,
+    pub dock_show_power_btn: bool,
     pub dock_magnification: bool,
     pub dock_show_media: bool,
     pub dock_show_weather: bool,
     pub dock_show_battery_ring: bool,
+    pub dock_show_battery_hub: bool,
     pub music_player_name: String,
     pub music_player_path: String,
     pub dock_apps: Vec<DockAppEntry>,
+    pub quick_panel_tiles: Vec<QuickPanelTile>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -159,11 +206,13 @@ impl Default for Settings {
             widget_system: true,
             widget_media: true,
             widget_battery: true,
+            widget_battery_hub: true,
             widget_weather: true,
             widget_calendar: true,
             widget_todo: true,
             widget_favorites: true,
             widget_search_bar: true,
+            show_peripheral_battery: true,
             search_greeting_name: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
             weather_enabled: true,
             weather_city: String::new(),
@@ -173,26 +222,47 @@ impl Default for Settings {
             favorite_apps: default_favorite_apps(),
             clipboard_items: Vec::new(),
             todos_by_date: HashMap::new(),
+            todo_color_far: "#38BDF8".to_string(),
+            todo_color_soon: "#F59E0B".to_string(),
+            todo_color_urgent: "#F43F5E".to_string(),
+            todo_urgent_days: 1,
+            todo_soon_days: 3,
+            ext_cal_enabled: false,
+            ext_cal_name: "Kalender Lain".to_string(),
+            ext_cal_source: String::new(),
+            ext_cal_color: "#2DD4BF".to_string(),
+            preferred_browser_name: String::new(),
+            preferred_browser_path: String::new(),
             dock_style: "modular".to_string(),
             dock_surface_style: "glass".to_string(),
             dock_bg_color: String::new(),
             dock_overlay_taskbar: true,
-            dock_auto_hide_win_taskbar: true,
-            dock_replace_win_taskbar: true,
+            dock_auto_hide_win_taskbar: false,
+            dock_replace_win_taskbar: false,
             dock_dodge_windows: true,
+            dock_follow_cursor: true,
+            onboarding_done: false,
             dock_width_percent: 100,
             dock_height_px: 54,
+            dock_bottom_margin: 6,
+            dock_icon_gap: 6,
+            dock_mag_percent: 36,
             dock_show_clock: true,
             dock_show_running_apps: true,
             dock_show_explorer: true,
             dock_show_music_jump: true,
+            dock_show_lock_btn: true,
+            dock_show_apps_btn: true,
+            dock_show_power_btn: true,
             dock_magnification: true,
             dock_show_media: true,
             dock_show_weather: true,
             dock_show_battery_ring: true,
+            dock_show_battery_hub: true,
             music_player_name: String::new(),
             music_player_path: String::new(),
             dock_apps: default_dock_apps(),
+            quick_panel_tiles: default_quick_panel_tiles(),
             extra: HashMap::new(),
         }
     }
@@ -282,12 +352,32 @@ impl Settings {
         } else {
             self.widget_opacity = -1;
         }
-        self.glass_radius = self.glass_radius.clamp(8, 26);
+        self.glass_radius = self.glass_radius.clamp(4, 28);
         self.lyrics_offset_ms = self.lyrics_offset_ms.clamp(-2000, 2000);
         self.dock_width_percent = self.dock_width_percent.clamp(50, 100);
         self.dock_height_px = self.dock_height_px.clamp(44, 78);
-        if !matches!(self.dock_style.as_str(), "pills" | "capsule" | "bar") {
-            self.dock_style = "pills".to_string();
+        self.dock_bottom_margin = self.dock_bottom_margin.clamp(0, 28);
+        self.dock_icon_gap = self.dock_icon_gap.clamp(2, 14);
+        self.dock_mag_percent = self.dock_mag_percent.clamp(0, 60);
+        self.todo_urgent_days = self.todo_urgent_days.clamp(0, 14);
+        self.todo_soon_days = self.todo_soon_days.clamp(self.todo_urgent_days.max(1), 30);
+        if parse_hex_rgb(&self.todo_color_far).is_none() {
+            self.todo_color_far = "#38BDF8".to_string();
+        }
+        if parse_hex_rgb(&self.todo_color_soon).is_none() {
+            self.todo_color_soon = "#F59E0B".to_string();
+        }
+        if parse_hex_rgb(&self.todo_color_urgent).is_none() {
+            self.todo_color_urgent = "#F43F5E".to_string();
+        }
+        if parse_hex_rgb(&self.ext_cal_color).is_none() {
+            self.ext_cal_color = "#2DD4BF".to_string();
+        }
+        if self.ext_cal_name.trim().is_empty() {
+            self.ext_cal_name = "Kalender Lain".to_string();
+        }
+        if !matches!(self.dock_style.as_str(), "modular" | "pills" | "capsule" | "bar") {
+            self.dock_style = "modular".to_string();
         }
         if !matches!(self.dock_surface_style.as_str(), "glass" | "solid") {
             self.dock_surface_style = "glass".to_string();
@@ -300,6 +390,13 @@ impl Settings {
         }
         if !matches!(self.widget_layout_mode.as_str(), "snap" | "free" | "locked") {
             self.widget_layout_mode = "snap".to_string();
+        }
+        if self.quick_panel_tiles.is_empty() {
+            self.quick_panel_tiles = default_quick_panel_tiles();
+        }
+        for t in &mut self.quick_panel_tiles {
+            t.span_w = t.span_w.clamp(1, 4);
+            t.span_h = t.span_h.clamp(1, 2);
         }
     }
 
@@ -322,6 +419,12 @@ impl Settings {
             }
         }
         None
+    }
+
+    pub fn peripheral_battery_active(&self) -> bool {
+        (self.show_widgets && self.widget_battery_hub)
+            || (self.show_dock && self.dock_show_battery_hub)
+            || (self.show_menubar && self.show_peripheral_battery)
     }
 
     pub fn set_widget_rect(&mut self, id: &str, x: i32, y: i32, w: i32, h: i32) {
@@ -418,6 +521,8 @@ impl Theme {
             "sunset_coral" => (Rgb::new(251, 113, 133), Rgb::new(22, 13, 18)),
             "amber_gold" => (Rgb::new(245, 158, 11), Rgb::new(20, 16, 11)),
             "violet_pulse" => (Rgb::new(167, 139, 250), Rgb::new(17, 13, 26)),
+            "rose_gold" => (Rgb::new(244, 114, 182), Rgb::new(24, 14, 20)),
+            "emerald" => (Rgb::new(52, 211, 153), Rgb::new(10, 20, 16)),
             "mono_frost" => (Rgb::new(226, 232, 240), Rgb::new(16, 18, 22)),
             _ => (Rgb::new(16, 242, 160), Rgb::new(10, 13, 14)),
         };
@@ -434,7 +539,7 @@ impl Theme {
         } else {
             glass_alpha
         };
-        let glass_radius = s.glass_radius.clamp(8, 26) as f32;
+        let glass_radius = s.glass_radius.clamp(4, 28) as f32;
 
         let dock_rgb = parse_hex_rgb(&s.dock_bg_color).unwrap_or(preset_surface);
         let dock_solid = s.dock_surface_style == "solid";

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -10,13 +10,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENWSE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
 };
 
-use crate::config::{Rgb, Settings, SurfaceStyle, Theme};
+use crate::calendar_sync::{days_between_iso, CalendarSnapshot};
+use crate::config::{parse_hex_rgb, Rgb, Settings, SurfaceStyle, Theme};
 use crate::media::{format_duration, MediaController, MediaSnapshot};
+use crate::peripherals::{DeviceKind, PeripheralSnapshot};
 use crate::platform::{
     cursor_pos, days_in_month, first_weekday_monday_based, indonesian_day_name,
     indonesian_month_full, indonesian_month_short, launch_local_exe, local_datetime,
-    open_url_default, primary_monitor_rect, set_window_desktop_z, toggle_or_focus_window,
-    OpenWindow, SystemSnapshot,
+    open_url_with_browser, primary_monitor_rect, primary_work_area_rect, set_window_desktop_z,
+    toggle_or_focus_window, OpenWindow, SystemSnapshot,
 };
 use crate::render::{color_f, rgba_u8, DecodedImage, GfxEngine, LayeredSurface, TextAlign};
 use crate::weather::{WeatherService, WeatherSnapshot};
@@ -30,18 +32,20 @@ pub enum WidgetKind {
     System,
     Media,
     Battery,
+    BatteryHub,
     Calendar,
     Favorites,
     SearchBar,
 }
 
 impl WidgetKind {
-    pub const ALL: [WidgetKind; 8] = [
+    pub const ALL: [WidgetKind; 9] = [
         WidgetKind::Clock,
         WidgetKind::Weather,
         WidgetKind::System,
         WidgetKind::Media,
         WidgetKind::Battery,
+        WidgetKind::BatteryHub,
         WidgetKind::Calendar,
         WidgetKind::Favorites,
         WidgetKind::SearchBar,
@@ -54,6 +58,7 @@ impl WidgetKind {
             Self::System => "system",
             Self::Media => "media",
             Self::Battery => "battery",
+            Self::BatteryHub => "battery_hub",
             Self::Calendar => "calendar",
             Self::Favorites => "favorites",
             Self::SearchBar => "searchbar",
@@ -67,6 +72,7 @@ impl WidgetKind {
             Self::System => (286, 134),
             Self::Media => (190, 114),
             Self::Battery => (88, 114),
+            Self::BatteryHub => (286, 114),
             Self::Calendar => (316, 412),
             Self::Favorites => (204, 198),
             Self::SearchBar => (368, 92),
@@ -78,8 +84,9 @@ impl WidgetKind {
             Self::Clock => (220, 88),
             Self::Weather => (210, 74),
             Self::System => (236, 116),
-            Self::Media => (176, 106),
-            Self::Battery => (82, 98),
+            Self::Media => (164, 100),
+            Self::Battery => (78, 96),
+            Self::BatteryHub => (180, 92),
             Self::Calendar => (264, 276),
             Self::Favorites => (176, 138),
             Self::SearchBar => (264, 82),
@@ -93,6 +100,7 @@ impl WidgetKind {
             Self::System => (480, 220),
             Self::Media => (380, 180),
             Self::Battery => (180, 180),
+            Self::BatteryHub => (480, 260),
             Self::Calendar => (480, 660),
             Self::Favorites => (360, 340),
             Self::SearchBar => (560, 132),
@@ -109,6 +117,7 @@ impl WidgetKind {
             Self::System => s.widget_system,
             Self::Media => s.widget_media,
             Self::Battery => s.widget_battery,
+            Self::BatteryHub => s.widget_battery_hub,
             Self::Calendar => s.widget_calendar || s.widget_todo,
             Self::Favorites => s.widget_favorites,
             Self::SearchBar => s.widget_search_bar,
@@ -121,6 +130,7 @@ pub enum WidgetExternalEvent {
     None,
     OpenTodoEditor(String),
     OpenSpotlight,
+    RefreshPeripherals,
 }
 
 #[derive(Clone)]
@@ -130,6 +140,7 @@ enum WidgetAction {
     MediaNext,
     MediaJump,
     WeatherRefresh,
+    PeripheralRefresh,
     LaunchFav(usize),
     CalPrevMonth,
     CalNextMonth,
@@ -220,16 +231,15 @@ impl WidgetManager {
         let dt = local_datetime();
         let mut tiles = Vec::new();
         let mut hwnd_map = HashMap::new();
-        let defaults = default_positions();
+        let defaults = default_layout_rects(settings);
 
         for kind in WidgetKind::ALL {
             let Some(hwnd) = create_hwnd(&format!("Vesper-RS Widget {}", kind.id())) else {
                 continue;
             };
-            let (dw, dh) = kind.default_size();
             let (min_w, min_h) = kind.min_size();
             let (max_w, max_h) = kind.max_size();
-            let (dx, dy) = *defaults.get(&kind).unwrap_or(&(24, 56));
+            let (dx, dy, dw, dh) = *defaults.get(&kind).unwrap_or(&(24, 56, 260, 100));
             let (x, y, w, h) = match settings.widget_rect(kind.id()) {
                 Some((sx, sy, sw, sh)) => (
                     sx,
@@ -239,7 +249,7 @@ impl WidgetManager {
                 ),
                 None => (dx, dy, dw, dh),
             };
-            let (cx, cy) = clamp_to_monitor(x, y, w, h, settings.dock_height_px);
+            let (cx, cy) = clamp_to_monitor(x, y, w, h, settings);
             let idx = tiles.len();
             hwnd_map.insert(hwnd.0 as isize, idx);
             tiles.push(WidgetTile {
@@ -284,11 +294,12 @@ impl WidgetManager {
     }
 
     pub fn reset_tile_size(&mut self, kind: WidgetKind, settings: &mut Settings) {
+        let defaults = default_layout_rects(settings);
         if let Some(tile) = self.tiles.iter_mut().find(|t| t.kind == kind) {
-            let (dw, dh) = kind.default_size();
+            let (_, _, dw, dh) = *defaults.get(&kind).unwrap_or(&(0, 0, kind.default_size().0, kind.default_size().1));
             tile.w = dw;
             tile.h = dh;
-            let (cx, cy) = clamp_to_monitor(tile.x, tile.y, tile.w, tile.h, settings.dock_height_px);
+            let (cx, cy) = clamp_to_monitor(tile.x, tile.y, tile.w, tile.h, settings);
             tile.x = cx;
             tile.y = cy;
             settings.set_widget_rect(kind.id(), tile.x, tile.y, tile.w, tile.h);
@@ -297,19 +308,17 @@ impl WidgetManager {
     }
 
     pub fn reset_all_layouts(&mut self, settings: &mut Settings) {
-        let defaults = default_positions();
+        let defaults = default_layout_rects(settings);
         settings.widget_layouts.clear();
         for tile in &mut self.tiles {
-            let (dw, dh) = tile.kind.default_size();
-            let (dx, dy) = *defaults.get(&tile.kind).unwrap_or(&(24, 56));
-            let (cx, cy) = clamp_to_monitor(dx, dy, dw, dh, settings.dock_height_px);
+            let (dx, dy, dw, dh) = *defaults.get(&tile.kind).unwrap_or(&(24, 56, tile.kind.default_size().0, tile.kind.default_size().1));
+            let (cx, cy) = clamp_to_monitor(dx, dy, dw, dh, settings);
             tile.x = cx;
             tile.y = cy;
             tile.w = dw;
             tile.h = dh;
             settings.set_widget_rect(tile.kind.id(), cx, cy, dw, dh);
         }
-        settings.save();
     }
 
     pub fn hide_tile(&mut self, kind: WidgetKind, settings: &mut Settings) {
@@ -319,6 +328,7 @@ impl WidgetManager {
             WidgetKind::System => settings.widget_system = false,
             WidgetKind::Media => settings.widget_media = false,
             WidgetKind::Battery => settings.widget_battery = false,
+            WidgetKind::BatteryHub => settings.widget_battery_hub = false,
             WidgetKind::Calendar => {
                 settings.widget_calendar = false;
                 settings.widget_todo = false;
@@ -329,13 +339,44 @@ impl WidgetManager {
         settings.save();
     }
 
+    pub fn place_widget_by_id(&mut self, id: &str, screen_x: i32, screen_y: i32, settings: &mut Settings) -> Option<WidgetKind> {
+        let kind = WidgetKind::ALL.iter().copied().find(|k| k.id() == id)?;
+        settings.show_widgets = true;
+        match kind {
+            WidgetKind::Clock => settings.widget_clock = true,
+            WidgetKind::Weather => {
+                settings.widget_weather = true;
+                settings.weather_enabled = true;
+            }
+            WidgetKind::System => settings.widget_system = true,
+            WidgetKind::Media => settings.widget_media = true,
+            WidgetKind::Battery => settings.widget_battery = true,
+            WidgetKind::BatteryHub => settings.widget_battery_hub = true,
+            WidgetKind::Calendar => settings.widget_calendar = true,
+            WidgetKind::Favorites => settings.widget_favorites = true,
+            WidgetKind::SearchBar => settings.widget_search_bar = true,
+        }
+        if let Some(tile) = self.tiles.iter_mut().find(|t| t.kind == kind) {
+            let (cx, cy) = clamp_to_monitor(
+                screen_x - tile.w / 2,
+                screen_y - tile.h / 2,
+                tile.w,
+                tile.h,
+                settings,
+            );
+            tile.x = cx;
+            tile.y = cy;
+            settings.set_widget_rect(kind.id(), cx, cy, tile.w, tile.h);
+        }
+        Some(kind)
+    }
+
     pub fn reload_positions(&mut self, settings: &Settings) {
-        let defaults = default_positions();
+        let defaults = default_layout_rects(settings);
         for tile in &mut self.tiles {
-            let (dw, dh) = tile.kind.default_size();
             let (min_w, min_h) = tile.kind.min_size();
             let (max_w, max_h) = tile.kind.max_size();
-            let (dx, dy) = *defaults.get(&tile.kind).unwrap_or(&(24, 56));
+            let (dx, dy, dw, dh) = *defaults.get(&tile.kind).unwrap_or(&(24, 56, tile.kind.default_size().0, tile.kind.default_size().1));
             let (x, y, w, h) = match settings.widget_rect(tile.kind.id()) {
                 Some((sx, sy, sw, sh)) => (
                     sx,
@@ -345,7 +386,7 @@ impl WidgetManager {
                 ),
                 None => (dx, dy, dw, dh),
             };
-            let (cx, cy) = clamp_to_monitor(x, y, w, h, settings.dock_height_px);
+            let (cx, cy) = clamp_to_monitor(x, y, w, h, settings);
             tile.x = cx;
             tile.y = cy;
             tile.w = w;
@@ -429,11 +470,11 @@ impl WidgetManager {
                             orig_y + dy,
                             tile.w,
                             tile.h,
-                            settings.dock_height_px,
+                            settings,
                         );
                         if settings.widget_layout_mode == "snap" {
                             (nx, ny) = magnetic_snap_pos(nx, ny, tile.w, tile.h, &neighbors);
-                            (nx, ny) = clamp_to_monitor(nx, ny, tile.w, tile.h, settings.dock_height_px);
+                            (nx, ny) = clamp_to_monitor(nx, ny, tile.w, tile.h, settings);
                         }
                         if nx != tile.x || ny != tile.y {
                             tile.x = nx;
@@ -569,17 +610,23 @@ impl WidgetManager {
                     }
                 }
                 WidgetAction::WeatherRefresh => weather_svc.refresh_now(),
+                WidgetAction::PeripheralRefresh => {
+                    ext = WidgetExternalEvent::RefreshPeripherals;
+                }
                 WidgetAction::LaunchFav(fi) => {
                     if let Some(app) = settings.favorite_apps.get(fi) {
                         if !app.url.trim().is_empty() {
-                            let _ = open_url_default(&app.url);
+                            let _ = open_url_with_browser(&app.url, &settings.preferred_browser_path);
                         } else if !app.path.trim().is_empty() {
-                            if let Some(stem) = Path::new(&app.path).file_stem().and_then(|s| s.to_str()) {
-                                let low = stem.to_lowercase();
-                                if let Some(w) = open_wins.iter().find(|w| w.proc_name.to_lowercase() == low) {
-                                    toggle_or_focus_window(w.hwnd);
-                                    return (Some(kind), false, WidgetExternalEvent::None);
-                                }
+                            if let Some(w) = open_wins.iter().find(|w| {
+                                (!w.exe_path.is_empty() && w.exe_path.eq_ignore_ascii_case(&app.path))
+                                    || Path::new(&app.path)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .map_or(false, |st| w.proc_name.eq_ignore_ascii_case(st))
+                            }) {
+                                toggle_or_focus_window(w.hwnd);
+                                return (Some(kind), false, WidgetExternalEvent::None);
                             }
                             let _ = launch_local_exe(&app.path, &app.args);
                         }
@@ -678,7 +725,7 @@ impl WidgetManager {
                 tile.x = ((sx + 4) / 8) * 8;
                 tile.y = ((sy + 4) / 8) * 8;
             }
-            let (cx, cy) = clamp_to_monitor(tile.x, tile.y, tile.w, tile.h, settings.dock_height_px);
+            let (cx, cy) = clamp_to_monitor(tile.x, tile.y, tile.w, tile.h, settings);
             tile.x = cx;
             tile.y = cy;
             settings.set_widget_rect(tile.kind.id(), tile.x, tile.y, tile.w, tile.h);
@@ -688,6 +735,7 @@ impl WidgetManager {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_all(
         &mut self,
         gfx: &mut GfxEngine,
@@ -696,16 +744,19 @@ impl WidgetManager {
         snap: &SystemSnapshot,
         media: &MediaSnapshot,
         weather: &WeatherSnapshot,
+        periph: &PeripheralSnapshot,
+        cal: &CalendarSnapshot,
     ) {
         self.sync_cover(gfx, media);
         let dragged_kind = self.drag.as_ref().map(|d| d.kind);
         for i in 0..self.tiles.len() {
             if self.tiles[i].visible && Some(self.tiles[i].kind) != dragged_kind {
-                self.render_idx(i, gfx, settings, theme, snap, media, weather);
+                self.render_idx(i, gfx, settings, theme, snap, media, weather, periph, cal);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_kind(
         &mut self,
         kind: WidgetKind,
@@ -715,11 +766,13 @@ impl WidgetManager {
         snap: &SystemSnapshot,
         media: &MediaSnapshot,
         weather: &WeatherSnapshot,
+        periph: &PeripheralSnapshot,
+        cal: &CalendarSnapshot,
     ) {
         self.sync_cover(gfx, media);
         if let Some(i) = self.tiles.iter().position(|t| t.kind == kind) {
             if self.tiles[i].visible {
-                self.render_idx(i, gfx, settings, theme, snap, media, weather);
+                self.render_idx(i, gfx, settings, theme, snap, media, weather, periph, cal);
             }
         }
     }
@@ -750,6 +803,8 @@ impl WidgetManager {
         snap: &SystemSnapshot,
         media: &MediaSnapshot,
         weather: &WeatherSnapshot,
+        periph: &PeripheralSnapshot,
+        cal: &CalendarSnapshot,
     ) {
         let cover_img = self.cover_img.clone();
         let cal_year = self.cal_year;
@@ -785,7 +840,8 @@ impl WidgetManager {
                 WidgetKind::System => draw_system_widget(g, wf, hf, sc, surf, theme, snap),
                 WidgetKind::Media => draw_media_widget(g, wf, hf, sc, surf, theme, media, cover_img.as_ref(), &mut zones, hover_idx),
                 WidgetKind::Battery => draw_battery_widget(g, wf, hf, sc, surf, theme, snap),
-                WidgetKind::Calendar => draw_calendar_todo_widget(g, wf, hf, sc, surf, theme, settings, cal_year, cal_month, &selected_date, &mut zones, hover_idx),
+                WidgetKind::BatteryHub => draw_battery_hub_widget(g, wf, hf, sc, surf, theme, periph, &mut zones, hover_idx),
+                WidgetKind::Calendar => draw_calendar_todo_widget(g, wf, hf, sc, surf, theme, settings, cal, cal_year, cal_month, &selected_date, &mut zones, hover_idx),
                 WidgetKind::Favorites => draw_favorites_widget(g, wf, hf, sc, surf, theme, settings, &mut zones, hover_idx),
                 WidgetKind::SearchBar => draw_searchbar_widget(g, wf, hf, sc, surf, theme, settings, &mut zones, hover_idx),
             }
@@ -1087,13 +1143,29 @@ fn draw_media_widget(
     }
 }
 
-fn draw_battery_widget(g: &mut GfxEngine, wf: f32, hf: f32, sc: f32, surf: SurfaceStyle, theme: &Theme, snap: &SystemSnapshot) {
+fn draw_battery_widget(
+    g: &mut GfxEngine,
+    wf: f32,
+    hf: f32,
+    sc: f32,
+    surf: SurfaceStyle,
+    theme: &Theme,
+    snap: &SystemSnapshot,
+) {
+    let track = if surf.is_light { rgba_u8(15, 23, 42, 26) } else { rgba_u8(255, 255, 255, 28) };
     let pct = if snap.has_battery { snap.battery_percent as f32 } else { 100.0 };
-    let bcol = if snap.is_charging { theme.ok } else if pct <= 15.0 { theme.danger } else if pct <= 25.0 { theme.warn } else { theme.accent };
+    let bcol = if snap.is_charging {
+        theme.ok
+    } else if pct <= 15.0 {
+        theme.danger
+    } else if pct <= 25.0 {
+        theme.warn
+    } else {
+        theme.accent
+    };
     let rad = ((wf.min(hf * 0.56)) * 0.36).clamp(18.0, 44.0);
     let cx = wf * 0.5;
     let cy = 14.0 + rad;
-    let track = if surf.is_light { rgba_u8(15, 23, 42, 26) } else { rgba_u8(255, 255, 255, 28) };
     g.draw_arc_ring(cx, cy, rad, (4.8 * sc).clamp(4.0, 8.0), pct, track, color_f(bcol, 0.95));
     g.draw_battery_icon(cx - 11.0, cy - 7.0, pct as u8, snap.has_battery, snap.is_charging, surf.is_light, surf.text_primary, theme.ok, theme.warn, theme.danger);
 
@@ -1101,6 +1173,168 @@ fn draw_battery_widget(g: &mut GfxEngine, wf: f32, hf: f32, sc: f32, surf: Surfa
     g.draw_text(&pct_str, D2D_RECT_F { left: 6.0, top: cy + rad + 4.0, right: wf - 6.0, bottom: hf - 22.0 }, (14.0 * sc).clamp(12.0, 24.0), 2, true, false, TextAlign::Center, color_f(surf.text_primary, 0.98));
     let status = if !snap.has_battery { "AC" } else if snap.is_charging { "Mengisi" } else { "Daya" };
     g.draw_text(status, D2D_RECT_F { left: 6.0, top: hf - 22.0, right: wf - 6.0, bottom: hf - 6.0 }, (10.0 * sc).clamp(9.0, 14.0), 1, false, false, TextAlign::Center, color_f(surf.text_secondary, 0.90));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_battery_hub_widget(
+    g: &mut GfxEngine,
+    wf: f32,
+    hf: f32,
+    sc: f32,
+    surf: SurfaceStyle,
+    theme: &Theme,
+    periph: &PeripheralSnapshot,
+    zones: &mut Vec<WidgetZone>,
+    hover_idx: Option<usize>,
+) {
+    let track = if surf.is_light { rgba_u8(15, 23, 42, 26) } else { rgba_u8(255, 255, 255, 28) };
+    let hdr_h = 26.0f32;
+    g.draw_text(
+        "BATTERYHUB",
+        D2D_RECT_F { left: 12.0, top: 7.0, right: wf - 66.0, bottom: hdr_h },
+        (9.4 * sc).clamp(9.0, 12.0),
+        2,
+        false,
+        false,
+        TextAlign::Left,
+        color_f(surf.accent_text, 0.92),
+    );
+
+    let ref_rc = D2D_RECT_F { left: wf - 62.0, top: 6.0, right: wf - 10.0, bottom: 24.0 };
+    let zrf = zones.len();
+    zones.push(WidgetZone { rect: ref_rc, action: WidgetAction::PeripheralRefresh });
+    let rf_bg = if hover_idx == Some(zrf) {
+        color_f(theme.accent, 0.28)
+    } else if surf.is_light {
+        rgba_u8(15, 23, 42, 14)
+    } else {
+        rgba_u8(255, 255, 255, 16)
+    };
+    if let Ok(br) = g.brush(rf_bg) {
+        let rr = D2D1_ROUNDED_RECT { rect: ref_rc, radiusX: 8.0, radiusY: 8.0 };
+        unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+    }
+    g.draw_text(
+        "Pindai",
+        ref_rc,
+        9.4,
+        1,
+        false,
+        false,
+        TextAlign::Center,
+        color_f(if hover_idx == Some(zrf) { surf.accent_text } else { surf.text_secondary }, 0.94),
+    );
+
+    if periph.devices.is_empty() {
+        let mid_y = hdr_h + (hf - hdr_h) * 0.5;
+        let ic_x = 34.0f32;
+        g.draw_arc_ring(ic_x, mid_y, 17.0, 3.2, 0.0, track, color_f(theme.accent, 0.35));
+        g.draw_device_icon(DeviceKind::Mouse, ic_x, mid_y, 15.0, color_f(surf.text_muted, 0.90));
+        g.draw_text(
+            "Belum ada perangkat",
+            D2D_RECT_F { left: 60.0, top: mid_y - 16.0, right: wf - 12.0, bottom: mid_y + 1.0 },
+            (11.4 * sc).clamp(10.5, 14.0),
+            2,
+            false,
+            false,
+            TextAlign::Left,
+            color_f(surf.text_primary, 0.94),
+        );
+        g.draw_text(
+            "Bluetooth / Dongle HID - Klik Pindai",
+            D2D_RECT_F { left: 60.0, top: mid_y + 1.0, right: wf - 12.0, bottom: mid_y + 18.0 },
+            (9.4 * sc).clamp(8.8, 12.0),
+            0,
+            false,
+            false,
+            TextAlign::Left,
+            color_f(surf.text_secondary, 0.88),
+        );
+        return;
+    }
+
+    let max_items = if hf >= 180.0 { 6 } else if wf >= 240.0 { 3 } else { 2 };
+    let count = periph.devices.len().min(max_items);
+    let rows = if hf >= 180.0 && count > 3 { 2 } else { 1 };
+    let cols = (count + rows - 1) / rows;
+    let pad_x = 10.0f32;
+    let body_top = hdr_h + 2.0;
+    let cell_w = (wf - pad_x * 2.0) / (cols as f32);
+    let cell_h = (hf - body_top - 8.0) / (rows as f32);
+
+    if count == 1 && wf >= 210.0 && rows == 1 {
+        let d = &periph.devices[0];
+        let mid_y = body_top + cell_h * 0.5;
+        let rad = (cell_h * 0.38).clamp(18.0, 30.0);
+        let cx = 18.0 + rad;
+        let rcol = if d.charging { theme.ok } else if d.percent <= 20 { theme.danger } else if d.percent <= 45 { theme.warn } else { theme.ok };
+        g.draw_arc_ring(cx, mid_y, rad, (rad * 0.19).clamp(3.6, 5.2), d.percent as f32, track, color_f(rcol, 0.96));
+        g.draw_device_icon(d.kind, cx, mid_y, (rad * 0.92).clamp(14.0, 22.0), color_f(surf.text_primary, 0.96));
+        let tx = cx + rad + 14.0;
+        g.draw_text(
+            &d.name,
+            D2D_RECT_F { left: tx, top: mid_y - 22.0, right: wf - 12.0, bottom: mid_y - 4.0 },
+            (12.2 * sc).clamp(11.0, 16.0),
+            2,
+            false,
+            false,
+            TextAlign::Left,
+            color_f(surf.text_primary, 0.98),
+        );
+        let pct_line = if d.charging { format!("{}%  Mengisi", d.percent) } else { format!("{}%", d.percent) };
+        g.draw_text(
+            &pct_line,
+            D2D_RECT_F { left: tx, top: mid_y - 3.0, right: wf - 12.0, bottom: mid_y + 19.0 },
+            (14.5 * sc).clamp(12.5, 20.0),
+            2,
+            true,
+            false,
+            TextAlign::Left,
+            color_f(rcol, 0.98),
+        );
+        return;
+    }
+
+    for (i, d) in periph.devices.iter().take(count).enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let x0 = pad_x + (col as f32) * cell_w;
+        let y0 = body_top + (row as f32) * cell_h;
+        let cx = x0 + cell_w * 0.5;
+        let rad = (cell_w.min(cell_h - 30.0) * 0.34).clamp(14.0, 26.0);
+        let cy = y0 + rad + 2.0;
+        let rcol = if d.charging {
+            theme.ok
+        } else if d.percent <= 20 {
+            theme.danger
+        } else if d.percent <= 45 {
+            theme.warn
+        } else {
+            theme.ok
+        };
+        g.draw_arc_ring(cx, cy, rad, (rad * 0.19).clamp(3.0, 4.8), d.percent as f32, track, color_f(rcol, 0.96));
+        g.draw_device_icon(d.kind, cx, cy, (rad * 0.92).clamp(12.0, 20.0), color_f(surf.text_primary, 0.95));
+        g.draw_text(
+            &format!("{}%", d.percent),
+            D2D_RECT_F { left: x0 + 2.0, top: cy + rad + 2.0, right: x0 + cell_w - 2.0, bottom: cy + rad + 17.0 },
+            (11.0 * sc).clamp(10.0, 14.0),
+            2,
+            true,
+            false,
+            TextAlign::Center,
+            color_f(surf.text_primary, 0.98),
+        );
+        g.draw_text(
+            &d.name,
+            D2D_RECT_F { left: x0 + 2.0, top: cy + rad + 16.0, right: x0 + cell_w - 2.0, bottom: y0 + cell_h },
+            (9.0 * sc).clamp(8.5, 11.2),
+            0,
+            false,
+            false,
+            TextAlign::Center,
+            color_f(surf.text_secondary, 0.90),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1112,6 +1346,7 @@ fn draw_calendar_todo_widget(
     surf: SurfaceStyle,
     theme: &Theme,
     settings: &Settings,
+    cal: &CalendarSnapshot,
     cal_year: i32,
     cal_month: u32,
     selected_date: &str,
@@ -1119,10 +1354,15 @@ fn draw_calendar_todo_widget(
     hover_idx: Option<usize>,
 ) {
     let dt = local_datetime();
+    let today_iso = format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day);
+    let ext_col = parse_hex_rgb(&settings.ext_cal_color).unwrap_or(Rgb::new(45, 212, 191));
+    let c_far = parse_hex_rgb(&settings.todo_color_far).unwrap_or(Rgb::new(56, 189, 248));
+    let c_soon = parse_hex_rgb(&settings.todo_color_soon).unwrap_or(Rgb::new(245, 158, 11));
+    let c_urg = parse_hex_rgb(&settings.todo_color_urgent).unwrap_or(Rgb::new(244, 63, 94));
+    let show_lower = settings.widget_todo || (settings.ext_cal_enabled && !cal.events_by_date.is_empty());
     let pad = 12.0f32;
     let nav_h = 26.0f32;
 
-    // Prev / Month Title (click=Today) / Next
     let prev_rc = D2D_RECT_F { left: pad, top: 10.0, right: pad + 26.0, bottom: 10.0 + nav_h };
     let next_rc = D2D_RECT_F { left: wf - pad - 26.0, top: 10.0, right: wf - pad, bottom: 10.0 + nav_h };
     let mid_rc = D2D_RECT_F { left: prev_rc.right + 4.0, top: 10.0, right: next_rc.left - 4.0, bottom: 10.0 + nav_h };
@@ -1147,7 +1387,6 @@ fn draw_calendar_todo_widget(
     let header = format!("{} {}", indonesian_month_full(cal_month), cal_year);
     g.draw_text(&header, mid_rc, (12.5 * sc).clamp(11.0, 18.0), 2, false, false, TextAlign::Center, color_f(if hover_idx == Some(z_mid) { theme.accent } else { surf.text_primary }, 0.96));
 
-    // Weekday headers
     let days_hdr = ["Sn", "Sl", "Rb", "Km", "Jm", "Sb", "Mg"];
     let cw = (wf - pad * 2.0) / 7.0;
     for (i, d) in days_hdr.iter().enumerate() {
@@ -1157,7 +1396,7 @@ fn draw_calendar_todo_widget(
 
     let first_col = first_weekday_monday_based(cal_year, cal_month);
     let total_days = days_in_month(cal_year, cal_month);
-    let cal_h = if settings.widget_todo { (hf * 0.44).clamp(132.0, 210.0) } else { (hf - 68.0).max(132.0) };
+    let cal_h = if show_lower { (hf * 0.44).clamp(132.0, 210.0) } else { (hf - 68.0).max(132.0) };
     let row_h = (cal_h / 6.0).clamp(21.0, 36.0);
 
     for day in 1..=total_days {
@@ -1176,7 +1415,10 @@ fn draw_calendar_todo_widget(
         let key = format!("{:04}-{:02}-{:02}", cal_year, cal_month, day);
         let is_today = cal_year == dt.year && cal_month == dt.month && day == dt.day;
         let is_sel = key == selected_date;
-        let has_todo = settings.todos_by_date.get(&key).map_or(false, |v| !v.is_empty());
+        let todo_list = settings.todos_by_date.get(&key);
+        let has_todo = todo_list.map_or(false, |v| !v.is_empty());
+        let has_ext = settings.ext_cal_enabled
+            && cal.events_by_date.get(&key).map_or(false, |v| !v.is_empty());
 
         let cx = l + cw * 0.5;
         let cy = t + row_h * 0.5;
@@ -1206,18 +1448,31 @@ fn draw_calendar_todo_widget(
         };
         g.draw_text(&day.to_string(), rc, (11.0 * sc).clamp(10.0, 15.0), if is_today || is_sel { 2 } else { 0 }, true, false, TextAlign::Center, col_txt);
 
-        if has_todo && !is_today {
-            if let Ok(dbr) = g.brush(color_f(theme.warn, 0.95)) {
-                unsafe { g.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: t + row_h - 3.0 }, radiusX: 2.0, radiusY: 2.0 }, &dbr) };
+        if (has_todo || has_ext) && !is_today {
+            let dot_y = t + row_h - 3.0;
+            if has_todo && has_ext {
+                let todo_col = todo_deadline_dot_color(todo_list, &today_iso, &key, settings, theme, c_far, c_soon, c_urg);
+                if let Ok(dbr) = g.brush(color_f(todo_col, 0.96)) {
+                    unsafe { g.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 3.0, y: dot_y }, radiusX: 1.9, radiusY: 1.9 }, &dbr) };
+                }
+                if let Ok(ebr) = g.brush(color_f(ext_col, 0.96)) {
+                    unsafe { g.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 3.0, y: dot_y }, radiusX: 1.9, radiusY: 1.9 }, &ebr) };
+                }
+            } else if has_todo {
+                let todo_col = todo_deadline_dot_color(todo_list, &today_iso, &key, settings, theme, c_far, c_soon, c_urg);
+                if let Ok(dbr) = g.brush(color_f(todo_col, 0.96)) {
+                    unsafe { g.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: dot_y }, radiusX: 2.1, radiusY: 2.1 }, &dbr) };
+                }
+            } else if let Ok(ebr) = g.brush(color_f(ext_col, 0.96)) {
+                unsafe { g.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: dot_y }, radiusX: 2.1, radiusY: 2.1 }, &ebr) };
             }
         }
     }
 
-    if !settings.widget_todo {
+    if !show_lower {
         return;
     }
 
-    // Divider + To-Do section for selected_date
     let sep_y = 62.0 + row_h * 6.0;
     if sep_y + 44.0 > hf {
         return;
@@ -1227,31 +1482,89 @@ fn draw_calendar_todo_widget(
     }
 
     let items = settings.todos_by_date.get(selected_date).cloned().unwrap_or_default();
+    let ext_events = if settings.ext_cal_enabled {
+        cal.events_by_date.get(selected_date).cloned().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let done_cnt = items.iter().filter(|it| it.done).count();
     let head_y = sep_y + 8.0;
-    g.draw_text(&format!("TUGAS  {selected_date}"), D2D_RECT_F { left: pad, top: head_y, right: wf - 84.0, bottom: head_y + 18.0 }, (10.5 * sc).clamp(9.5, 14.0), 2, false, false, TextAlign::Left, color_f(surf.accent_text, 0.94));
-    g.draw_text(&format!("{done_cnt}/{}", items.len()), D2D_RECT_F { left: wf - 84.0, top: head_y, right: wf - pad - 28.0, bottom: head_y + 18.0 }, (10.5 * sc).clamp(9.5, 14.0), 1, true, false, TextAlign::Right, color_f(surf.text_muted, 0.90));
+    let hdr_lbl = if !ext_events.is_empty() && !settings.widget_todo {
+        format!("JADWAL  {selected_date}")
+    } else {
+        format!("AGENDA  {selected_date}")
+    };
+    g.draw_text(&hdr_lbl, D2D_RECT_F { left: pad, top: head_y, right: wf - 84.0, bottom: head_y + 18.0 }, (10.5 * sc).clamp(9.5, 14.0), 2, false, false, TextAlign::Left, color_f(surf.accent_text, 0.94));
 
-    let add_rc = D2D_RECT_F { left: wf - pad - 22.0, top: head_y - 1.0, right: wf - pad, bottom: head_y + 19.0 };
-    let z_add = zones.len();
-    zones.push(WidgetZone { rect: add_rc, action: WidgetAction::AddTodo(selected_date.to_string()) });
-    if let Ok(br) = g.brush(color_f(theme.accent, if hover_idx == Some(z_add) { 0.96 } else { 0.24 })) {
-        let rr = D2D1_ROUNDED_RECT { rect: add_rc, radiusX: 6.0, radiusY: 6.0 };
-        unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+    if settings.widget_todo {
+        g.draw_text(&format!("{done_cnt}/{}", items.len()), D2D_RECT_F { left: wf - 84.0, top: head_y, right: wf - pad - 28.0, bottom: head_y + 18.0 }, (10.5 * sc).clamp(9.5, 14.0), 1, true, false, TextAlign::Right, color_f(surf.text_muted, 0.90));
+
+        let add_rc = D2D_RECT_F { left: wf - pad - 22.0, top: head_y - 1.0, right: wf - pad, bottom: head_y + 19.0 };
+        let z_add = zones.len();
+        zones.push(WidgetZone { rect: add_rc, action: WidgetAction::AddTodo(selected_date.to_string()) });
+        if let Ok(br) = g.brush(color_f(theme.accent, if hover_idx == Some(z_add) { 0.96 } else { 0.24 })) {
+            let rr = D2D1_ROUNDED_RECT { rect: add_rc, radiusX: 6.0, radiusY: 6.0 };
+            unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+        }
+        g.draw_text(
+            "+",
+            add_rc,
+            13.0,
+            2,
+            false,
+            false,
+            TextAlign::Center,
+            color_f(if hover_idx == Some(z_add) { theme.accent_on } else { surf.accent_text }, 0.98),
+        );
     }
-    g.draw_text(
-        "+",
-        add_rc,
-        13.0,
-        2,
-        false,
-        false,
-        TextAlign::Center,
-        color_f(if hover_idx == Some(z_add) { theme.accent_on } else { surf.accent_text }, 0.98),
-    );
 
     let mut ty = head_y + 24.0;
-    if items.is_empty() {
+    for ev in &ext_events {
+        if ty + 23.0 > hf - 10.0 {
+            break;
+        }
+        let row_rc = D2D_RECT_F { left: pad, top: ty, right: wf - pad, bottom: ty + 22.0 };
+        if let Ok(br) = g.brush(color_f(ext_col, 0.14)) {
+            let rr = D2D1_ROUNDED_RECT { rect: row_rc, radiusX: 6.0, radiusY: 6.0 };
+            unsafe { g.rt.FillRoundedRectangle(&rr, &br) };
+        }
+        if let Ok(bar) = g.brush(color_f(ext_col, 0.96)) {
+            let brc = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: pad + 2.0, top: ty + 3.0, right: pad + 5.2, bottom: ty + 19.0 },
+                radiusX: 1.6,
+                radiusY: 1.6,
+            };
+            unsafe { g.rt.FillRoundedRectangle(&brc, &bar) };
+        }
+        let time_w = if ev.all_day { 52.0 } else { 38.0 };
+        g.draw_text(
+            &ev.time_label,
+            D2D_RECT_F { left: pad + 9.0, top: ty, right: pad + 9.0 + time_w, bottom: ty + 22.0 },
+            (9.6 * sc).clamp(9.0, 12.5),
+            2,
+            !ev.all_day,
+            false,
+            TextAlign::Left,
+            color_f(ext_col, 0.98),
+        );
+        g.draw_text(
+            &ev.title,
+            D2D_RECT_F { left: pad + 12.0 + time_w, top: ty, right: wf - pad - 6.0, bottom: ty + 22.0 },
+            (11.0 * sc).clamp(10.0, 14.5),
+            1,
+            false,
+            false,
+            TextAlign::Left,
+            color_f(surf.text_primary, 0.96),
+        );
+        ty += 25.0;
+    }
+
+    if !settings.widget_todo {
+        return;
+    }
+
+    if items.is_empty() && ext_events.is_empty() {
         let empty_rc = D2D_RECT_F { left: pad, top: ty + 6.0, right: wf - pad, bottom: ty + 32.0 };
         zones.push(WidgetZone { rect: empty_rc, action: WidgetAction::AddTodo(selected_date.to_string()) });
         g.draw_text("Klik + untuk tambah tugas baru", empty_rc, (11.0 * sc).clamp(10.0, 15.0), 0, false, false, TextAlign::Center, color_f(surf.text_muted, 0.80));
@@ -1303,6 +1616,28 @@ fn draw_calendar_todo_widget(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn todo_deadline_dot_color(
+    todos: Option<&Vec<crate::config::TodoItem>>,
+    today_iso: &str,
+    date_iso: &str,
+    settings: &Settings,
+    theme: &Theme,
+    c_far: Rgb,
+    c_soon: Rgb,
+    c_urg: Rgb,
+) -> Rgb {
+    let any_pending = todos.map_or(false, |v| v.iter().any(|t| !t.done));
+    if !any_pending {
+        return theme.ok;
+    }
+    match days_between_iso(today_iso, date_iso) {
+        Some(d) if d <= settings.todo_urgent_days => c_urg,
+        Some(d) if d <= settings.todo_soon_days => c_soon,
+        _ => c_far,
+    }
+}
+
 fn web_badge_style(name: &str, url: &str) -> (Rgb, &'static str) {
     let low = format!("{url} {name}").to_lowercase();
     if low.contains("youtube") {
@@ -1317,6 +1652,12 @@ fn web_badge_style(name: &str, url: &str) -> (Rgb, &'static str) {
         (Rgb::new(51, 65, 85), "GH")
     } else if low.contains("discord") {
         (Rgb::new(99, 102, 241), "D")
+    } else if low.contains("gmail") || low.contains("mail.google") {
+        (Rgb::new(234, 67, 53), "M")
+    } else if low.contains("netflix") {
+        (Rgb::new(220, 38, 38), "N")
+    } else if low.contains("twitch") {
+        (Rgb::new(145, 70, 255), "TW")
     } else {
         (Rgb::new(56, 189, 248), "")
     }
@@ -1377,7 +1718,7 @@ fn draw_favorites_widget(
             right: x0 + (cw + ico_s) * 0.5,
             bottom: y0 + (ch + ico_s) * 0.5,
         };
-        let drew_ico = if !app.path.is_empty() && Path::new(&app.path).is_file() {
+        let drew_ico = if !app.path.is_empty() {
             if let Some(bmp) = g.exe_icon_bitmap(&app.path) {
                 g.draw_bitmap(&bmp, ico_rc);
                 true
@@ -1480,35 +1821,156 @@ fn magnetic_snap_pos(x: i32, y: i32, w: i32, h: i32, neighbors: &[(i32, i32, i32
     (best_x, best_y)
 }
 
-fn default_positions() -> HashMap<WidgetKind, (i32, i32)> {
-    let mon = primary_monitor_rect();
-    let w = (mon.right - mon.left).max(1024);
-    let right_x = mon.left + w - 306;
-    let left_x = mon.left + 20;
-    let center_x = mon.left + (w - 368) / 2;
+fn active_widget_work_rect(settings: &Settings) -> RECT {
+    if settings.dock_replace_win_taskbar {
+        primary_monitor_rect()
+    } else {
+        primary_work_area_rect()
+    }
+}
+
+fn compute_responsive_layout(
+    work: RECT,
+    show_menubar: bool,
+    show_dock: bool,
+    dock_h: i32,
+    dock_margin: i32,
+) -> HashMap<WidgetKind, (i32, i32, i32, i32)> {
+    let margin_x = 14;
+    let safe_left = work.left + margin_x;
+    let safe_right = work.right - margin_x;
+    let safe_top = work.top + if show_menubar { 36 } else { 18 };
+    let dock_reserve = if show_dock { dock_h.clamp(44, 78) + dock_margin.clamp(0, 28) + 12 } else { 14 };
+    let safe_bot = work.bottom - dock_reserve;
+    let avail_w = (safe_right - safe_left).max(640);
+    let avail_h = (safe_bot - safe_top).max(480);
+    let gap = if avail_h < 680 { 8 } else { 10 };
+
     let mut map = HashMap::new();
 
-    // Right column (mirrors Python Vesper default stack!)
-    map.insert(WidgetKind::Clock, (right_x, mon.top + 52));
-    map.insert(WidgetKind::Weather, (right_x, mon.top + 164));
-    map.insert(WidgetKind::System, (right_x, mon.top + 260));
-    map.insert(WidgetKind::Media, (right_x, mon.top + 404));
-    map.insert(WidgetKind::Battery, (right_x + 198, mon.top + 404));
+    // Right column: Clock, Weather, System, Media+Battery, BatteryHub
+    let rw = if avail_w < 1220 { 262 } else { 286 };
+    let rx = safe_right - rw;
+    let mut clock_h = 102;
+    let mut weather_h = 86;
+    let mut sys_h = 134;
+    let mut media_h = 114;
+    let mut bhub_h = 114;
+    let total_r = clock_h + weather_h + sys_h + media_h + bhub_h + gap * 4;
+    if total_r > avail_h {
+        let scale = ((avail_h - gap * 4) as f32 / (total_r - gap * 4) as f32).clamp(0.78, 1.0);
+        clock_h = ((clock_h as f32) * scale).round() as i32;
+        weather_h = ((weather_h as f32) * scale).round() as i32;
+        sys_h = ((sys_h as f32) * scale).round() as i32;
+        media_h = ((media_h as f32) * scale).round() as i32;
+        bhub_h = ((bhub_h as f32) * scale).round() as i32;
+        clock_h = clock_h.clamp(88, 102);
+        weather_h = weather_h.clamp(74, 86);
+        sys_h = sys_h.clamp(116, 134);
+        media_h = media_h.clamp(100, 114);
+        bhub_h = bhub_h.clamp(92, 114);
+    }
 
-    // Left column
-    map.insert(WidgetKind::Calendar, (left_x, mon.top + 52));
-    map.insert(WidgetKind::Favorites, (left_x, mon.top + 474));
+    let mut ry = safe_top;
+    map.insert(WidgetKind::Clock, (rx, ry, rw, clock_h));
+    ry += clock_h + gap;
+    map.insert(WidgetKind::Weather, (rx, ry, rw, weather_h));
+    ry += weather_h + gap;
+    map.insert(WidgetKind::System, (rx, ry, rw, sys_h));
+    ry += sys_h + gap;
+    let bat_w = if rw < 274 { 80 } else { 88 };
+    let med_w = (rw - bat_w - gap).max(164);
+    map.insert(WidgetKind::Media, (rx, ry, med_w, media_h));
+    map.insert(WidgetKind::Battery, (rx + med_w + gap, ry, bat_w, media_h));
+    ry += media_h + gap;
+    let bhub_final_h = bhub_h.min((safe_bot - ry).max(92));
+    map.insert(WidgetKind::BatteryHub, (rx, ry, rw, bhub_final_h));
 
-    // Top-center search bar below island
-    map.insert(WidgetKind::SearchBar, (center_x, mon.top + 64));
+    // Left column: Calendar + Favorites (scaled so they never touch Dock)
+    let lw = if avail_w < 1220 { 274 } else { 308 };
+    let fav_w = if avail_w < 1220 { 196 } else { 208 };
+    let fav_h = ((avail_h as f32) * 0.28).round().clamp(146.0, 198.0) as i32;
+    let cal_h = (avail_h - fav_h - gap).clamp(276, 404);
+    map.insert(WidgetKind::Calendar, (safe_left, safe_top, lw, cal_h));
+    let fav_y = (safe_top + cal_h + gap).min(safe_bot - fav_h);
+    map.insert(WidgetKind::Favorites, (safe_left, fav_y, fav_w, fav_h));
+
+    // Top-center SearchBar centered cleanly in the middle corridor below Island
+    let mid_l = safe_left + lw + 12;
+    let mid_r = rx - 12;
+    let mid_avail = mid_r - mid_l;
+    let sb_w = if mid_avail >= 264 { mid_avail.min(368) } else { 300 };
+    let sb_x = if mid_avail >= 264 {
+        mid_l + (mid_avail - sb_w) / 2
+    } else {
+        safe_left + (avail_w - sb_w) / 2
+    };
+    let sb_y = safe_top + 26;
+    map.insert(WidgetKind::SearchBar, (sb_x, sb_y, sb_w, 88));
     map
 }
 
-fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32, dock_h: i32) -> (i32, i32) {
-    let mon = primary_monitor_rect();
-    let min_x = mon.left + 6;
-    let max_x = (mon.right - w - 6).max(min_x);
-    let min_y = mon.top + 6;
-    let max_y = (mon.bottom - dock_h - h - 12).max(min_y);
+fn default_layout_rects(settings: &Settings) -> HashMap<WidgetKind, (i32, i32, i32, i32)> {
+    let work = active_widget_work_rect(settings);
+    compute_responsive_layout(
+        work,
+        settings.show_menubar,
+        settings.show_dock,
+        settings.dock_height_px,
+        settings.dock_bottom_margin,
+    )
+}
+
+fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32, settings: &Settings) -> (i32, i32) {
+    let work = active_widget_work_rect(settings);
+    let min_x = work.left + 6;
+    let max_x = (work.right - w - 6).max(min_x);
+    let min_y = work.top + if settings.show_menubar { 30 } else { 6 };
+    let dock_pad = if settings.show_dock {
+        settings.dock_height_px.clamp(44, 78) + settings.dock_bottom_margin.clamp(0, 28) + 8
+    } else {
+        8
+    };
+    let max_y = (work.bottom - dock_pad - h).max(min_y);
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+        a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+    }
+
+    #[test]
+    fn responsive_default_layout_never_overlaps() {
+        let cases = [
+            RECT { left: 0, top: 0, right: 1280, bottom: 720 },
+            RECT { left: 0, top: 0, right: 1366, bottom: 768 },
+            RECT { left: 64, top: 0, right: 1536, bottom: 864 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        ];
+        for work in cases {
+            let layout = compute_responsive_layout(work, true, true, 54, 6);
+            let dock_top = work.bottom - 54 - 6 - 12;
+            let entries: Vec<(WidgetKind, (i32, i32, i32, i32))> = layout.into_iter().collect();
+            for &(k, r) in &entries {
+                assert!(r.0 >= work.left + 10, "{:?} out of left margin on {:?}", k, work);
+                assert!(r.0 + r.2 <= work.right - 10, "{:?} out of right margin on {:?}", k, work);
+                assert!(r.1 + r.3 <= dock_top + 4, "{:?} collides with dock on {:?}: bot={} dock={}", k, work, r.1 + r.3, dock_top);
+            }
+            for i in 0..entries.len() {
+                for j in (i + 1)..entries.len() {
+                    assert!(
+                        !rects_overlap(entries[i].1, entries[j].1),
+                        "Overlap between {:?} and {:?} on {:?}",
+                        entries[i].0,
+                        entries[j].0,
+                        work
+                    );
+                }
+            }
+        }
+    }
 }
